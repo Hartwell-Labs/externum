@@ -67,6 +67,9 @@ them are fixed.
   and `for i in range(n)` binds `Int`.
 - **Annotated fields** — `self.ctx: List[Int] = []` (and `arr[i]: T = v`) are
   supported; the annotation is recorded for the checker and never emitted.
+- **Module-qualified annotations** — `v: corpus.Vocab = ...` and
+  `def f(m: iskra.Model)` parse as one type; the annotation parser used to
+  stop at the dot and report "`Vocab` is not declared".
 
 ### Fixed
 - **Annotated attribute assignment was destroyed by the parser** — the target

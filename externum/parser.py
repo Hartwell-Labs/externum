@@ -555,6 +555,10 @@ class Parser:
             elif t == "COMMA":
                 parts.append(",")
                 self.pos += 1
+            elif t == "DOT":
+                # module-qualified type: `corpus.Vocab`, `iskra.Model`
+                parts.append(".")
+                self.pos += 1
             elif t in ("IDENTIFIER", "BUILTIN"):
                 parts.append(str(tok.value))
                 self.pos += 1

@@ -190,6 +190,26 @@ class TestBackendParity(unittest.TestCase):
         self.assertEqual(run_vm(src), '1 1')
 
 
+class TestModuleQualifiedTypes(unittest.TestCase):
+    """`corpus.Vocab` must work as a type annotation (v4.5.0).
+
+    The annotation parser only accepted IDENTIFIER/BUILTIN tokens, so a type
+    imported from another module stopped at the dot and the checker reported
+    "`Vocab` is not declared".
+    """
+
+    def test_dotted_type_annotation_is_recorded_whole(self):
+        ast = list(Parser(Lexer("x: corpus.Vocab = make()\n").tokenize()).parse())
+        types = [c for c in ast[0].children if c.type == "TYPE"]
+        self.assertEqual(len(types), 1)
+        self.assertEqual(types[0].value, "corpus.Vocab")
+
+    def test_dotted_type_in_parameter(self):
+        src = "def f(m: iskra.Model) -> Int:\n    return 1\n"
+        ast = list(Parser(Lexer(src).tokenize()).parse())
+        self.assertIn("iskra.Model", repr(ast[0].children))
+
+
 class TestBitwiseExpressions(unittest.TestCase):
     """Bitwise operators were missing from the VM's expression splitter.
 
