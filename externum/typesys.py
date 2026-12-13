@@ -147,6 +147,60 @@ def _base_of(t: str | None) -> str | None:
     return t.split("[")[0].strip()
 
 
+def _generic_args(t: str | None) -> list[str]:
+    """Split generic arguments at the top level: `Dict[Str, List[Int]]`
+    -> `["Str", "List[Int]"]`. Nested brackets stay intact."""
+    if not t or "[" not in t:
+        return []
+    stripped = t.strip()
+    if not stripped.endswith("]"):
+        return []
+    inner = stripped[stripped.index("[") + 1 : stripped.rindex("]")]
+    args: list[str] = []
+    depth = 0
+    cur: list[str] = []
+    for ch in inner:
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+        if ch == "," and depth == 0:
+            args.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        args.append(tail)
+    return args
+
+
+def _elem_type(t: str | None) -> str | None:
+    """Element type read out of a container annotation:
+    `List[Int]` -> `Int`, `Dict[Str, Int]` -> `Int` (the value type)."""
+    base = _base_of(t)
+    args = _generic_args(t)
+    if base in ("List", "Set", "Tuple") and args:
+        return args[0]
+    if base == "Dict" and len(args) >= 2:
+        return args[1]
+    return None
+
+
+def _key_type(t: str | None) -> str | None:
+    """Type produced by iterating a container: `List[Int]` -> `Int`,
+    `Dict[Str, Int]` -> `Str` (keys), `Str` -> `Str`."""
+    base = _base_of(t)
+    args = _generic_args(t)
+    if base in ("List", "Set", "Tuple") and args:
+        return args[0]
+    if base == "Dict" and args:
+        return args[0]
+    if base == "Str":
+        return "Str"
+    return None
+
+
 def _is_ptr(t: str | None) -> bool:
     return _base_of(t) == "Ptr"
 
@@ -326,17 +380,21 @@ class TypeChecker:
             self._exit_scope()
         elif t == "FOR":
             self._enter_scope()
-            # loop variables are implicitly bound (like Rust `for i in ...`)
-            if node.value:
-                for var in node.value.split(","):
-                    var = var.strip()
-                    if var and var != "_":
-                        self._declare(var, "Any", 0, mutable=True)
             if node.children and node.children[0].type == "ITERABLE":
                 it = node.children[0].children[0]
                 self._check_expr(it)
+                # loop variables are implicitly bound (like Rust `for i in ...`)
+                # and take the element type of what is being iterated:
+                # `for i in xs` with `xs: List[Int]` makes `i: Int`.
+                if node.value:
+                    self._bind_loop_vars(node.value, it)
                 self._check_branches(node.children[1:])
             else:
+                if node.value:
+                    for var in node.value.split(","):
+                        var = var.strip()
+                        if var and var != "_":
+                            self._declare(var, "Any", 0, mutable=True)
                 self._check_branches(node.children)
             self._exit_scope()
         elif t == "MATCH":
@@ -515,7 +573,12 @@ class TypeChecker:
         target = node.children[0]
         value = node.children[1] if len(node.children) > 1 else None
         if target.type == "IDENTIFIER":
-            self._assign_target(target.value, None, value, 0)
+            # an annotation written on the assignment itself wins over the
+            # parser's global name->type table (two functions may both use `s`)
+            inline = None
+            if len(node.children) > 2 and node.children[2].type == "TYPE":
+                inline = node.children[2].value
+            self._assign_target(target.value, inline, value, 0)
         elif target.type == "DEREF":
             ptr = self._deref_target_name(target)
             if ptr and ptr in self.freed:
@@ -542,7 +605,7 @@ class TypeChecker:
                 self._declare(name, "Any", line, mutable=True)
                 existing = self.symbols.get(name)
             else:
-                declared_type = self.annotations.get(name)
+                declared_type = type_ or self.annotations.get(name)
                 if declared_type or name in self.globals:
                     self._declare(
                         name, declared_type or "Any", line, mutable=name in self.mutable or name in self.globals
@@ -696,6 +759,37 @@ class TypeChecker:
                 self._err(f"use-after-free: dereference of freed pointer `{name}`", 0)
 
     # --------------------------------------------------------------- inference
+    def _bind_loop_vars(self, value: str, iterable: ASTNode):
+        """Bind FOR targets to the element type of the iterable.
+
+        `for i in xs` (xs: List[Int])      -> i: Int
+        `for k in d`  (d: Dict[Str, Int])  -> k: Str
+        `for k, v in d.items()`            -> k: Str, v: Int
+        `for i in range(n)`                -> i: Int
+        Any iterable without generic arguments stays `Any` — never narrower.
+        """
+        names = [v.strip() for v in value.split(",")]
+        if iterable.type == "CALL" and iterable.value == "range":
+            for var in names:
+                if var and var != "_":
+                    self._declare(var, "Int", 0, mutable=True)
+            return
+        it_type = self._infer(iterable) or ""
+        if not it_type and iterable.type == "IDENTIFIER":
+            it_type = self.annotations.get(iterable.value) or ""
+        if _base_of(it_type) == "Dict" and len(names) > 1:
+            args = _generic_args(it_type)
+            for i, var in enumerate(names):
+                if not var or var == "_":
+                    continue
+                declared = args[i] if i < len(args) else "Any"
+                self._declare(var, declared, 0, mutable=True)
+            return
+        elem = _key_type(it_type) or "Any"
+        for var in names:
+            if var and var != "_":
+                self._declare(var, elem, 0, mutable=True)
+
     def _infer(self, node: ASTNode) -> str | None:
         """Best-effort type inference for expressions."""
         if node is None:
@@ -713,7 +807,7 @@ class TypeChecker:
             if node.value == "None":
                 return "Optional"
             sym = self.symbols.get(node.value)
-            return sym.type if sym else None
+            return sym.type if sym else self.annotations.get(node.value)
         if t == "CALL":
             ret = self.signatures.get(node.value, {}).get("ret") if node.value in self.signatures else None
             if ret:
@@ -755,9 +849,17 @@ class TypeChecker:
             return "Bool"
         if s == "None":
             return "Optional"
+        # dotted names (`self.ctx`, `obj.size`) carry their declared annotation;
+        # attributes have no symbol-table entry, so the annotation is the type
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+", s):
+            return self.annotations.get(s)
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", s):
             sym = self.symbols.get(s)
-            return sym.type if sym else None
+            if sym:
+                return sym.type
+            # a declaration recorded by the parser (`x: T`) but not yet
+            # reached by the checker still has a known type
+            return self.annotations.get(s)
         m = re.fullmatch(r"\((.*)\)", s)
         if m:
             return self._infer_str(m.group(1))
@@ -782,13 +884,16 @@ class TypeChecker:
                 return "List"
             return "Any"
         # slice/index access: `recv[i]` has the *element* type of `recv`
+        # (`List[Int]` -> Int, `Dict[Str, Int]` -> Int, `Str` -> Str)
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*\[[^\]]*\]", s):
             recv = s.split("[", 1)[0]
             recv_type = self._infer_str(recv)
             if recv_type:
-                flat = recv_type.replace(" ", "")
-                if flat.startswith("List["):
-                    return flat[5:-1] or "Any"
+                elem = _elem_type(recv_type)
+                if elem:
+                    return elem
+                if _base_of(recv_type) == "Str":
+                    return "Str"
                 return recv_type
             return "Any"
         if s.startswith("alloc(") or s.startswith("addr("):

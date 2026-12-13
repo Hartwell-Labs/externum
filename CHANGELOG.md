@@ -2,6 +2,37 @@
 
 All notable changes to Externum will be documented in this file.
 
+## [Unreleased]
+
+Generic type arguments become usable end to end, and the three defects behind
+them are fixed.
+
+### Added
+- **`List[T]` / `Dict[K, V]` are enforced by the checker** — `List[Int][i]`
+  has type `Int`, `Dict[Str, Int]["k"]` has type `Int`, and violating the
+  declared element type is a compile error (no new leniency).
+- **Typed loop bindings** — `for x in xs` binds the element type of
+  `List[T]`, `for k in d` the key type of `Dict[K, V]`, `for k, v in d` both,
+  and `for i in range(n)` binds `Int`.
+- **Annotated fields** — `self.ctx: List[Int] = []` (and `arr[i]: T = v`) are
+  supported; the annotation is recorded for the checker and never emitted.
+
+### Fixed
+- **Annotated attribute assignment was destroyed by the parser** — the target
+  was dropped and the annotation emitted as code, so `self.ctx: List[Int] = []`
+  became `List[Int] = []` (Python backend) or `Int = 0` (VM). Annotated
+  fields now work on both backends.
+- **`Dict[Str, Int]` in a parameter list was split at its inner comma**, which
+  produced bogus parameters such as `Int ]` and "needs a type annotation"
+  errors. Parameter parsing is now bracket-aware.
+- **A local annotation inherited a same-named global's type** — the parser's
+  name→type table was global, so `mut s: Int` inside a function took the type
+  of a module-level `s`. An annotation on the assignment now wins.
+- **VM: a write inside a function clobbered a module-level variable** — the
+  VM resolved any name that existed at module scope to the global slot, so
+  `mut s: Int` in a function overwrote the module's `s`. Writes now create a
+  local binding unless the function declares `global name`.
+
 ## [4.4.0] - 2026-11-12 — "Titan"
 
 Language and VM parity release: the bytecode VM (the default `externum run`

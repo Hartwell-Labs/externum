@@ -256,7 +256,12 @@ class Parser:
                 if self.pos < len(self.tokens) and self.tokens[self.pos].type == "ASSIGN":
                     self.pos += 1
                     val = self._parse_expression()
-                    return ASTNode("ASSIGN", children=[ASTNode("IDENTIFIER", value=name), val])
+                    # the declared type rides along with the assignment: a local
+                    # `mut s: Int` must not inherit a same-named global's type
+                    kids = [ASTNode("IDENTIFIER", value=name), val]
+                    if ann:
+                        kids.append(ASTNode("TYPE", value=ann))
+                    return ASTNode("ASSIGN", children=kids)
                 return ASTNode("DECLARE", value=name, children=[ASTNode("TYPE", value=ann or "Any")])
             elif self.pos < len(self.tokens) and self.tokens[self.pos].type == "ASSIGN":
                 # untyped declaration with initializer:  mut x = <expr>
@@ -281,8 +286,29 @@ class Parser:
                 if self.pos < len(self.tokens) and self.tokens[self.pos].type == "ASSIGN":
                     self.pos += 1
                     val = self._parse_expression()
-                    return ASTNode("ASSIGN", children=[expr, val])
+                    kids = [expr, val]
+                    if ann:
+                        kids.append(ASTNode("TYPE", value=ann))
+                    return ASTNode("ASSIGN", children=kids)
                 return ASTNode("DECLARE", value=expr.value, children=[ASTNode("TYPE", value=ann or "Any")])
+            if expr.type in ("DOT", "INDEX") and self.tokens[self.pos].type == "COLON":
+                # Annotated field / element declaration: `self.ctx: List[Int] = []`,
+                # `board[i]: Int = 0`. The annotation is a type, not a subscript:
+                # the target has to survive into the AST with its declared type.
+                self.pos += 1
+                ann = self._parse_type_annotation()
+                target_name = self._node_to_str(expr)
+                if ann:
+                    self.annotations[target_name] = ann
+                if self.pos < len(self.tokens) and self.tokens[self.pos].type == "ASSIGN":
+                    self.pos += 1
+                    val = self._parse_expression()
+                    kids = [expr, val]
+                    if ann:
+                        kids.append(ASTNode("TYPE", value=ann))
+                    return ASTNode("ASSIGN", children=kids)
+                # declared without an initializer — same as assigning None
+                return ASTNode("ASSIGN", children=[expr, ASTNode("EXPRESSION", value="None")])
             nxt = self.tokens[self.pos]
             # tuple unpacking target:  a, b = 1, 2
             if nxt.type == "COMMA" and expr.type in ("IDENTIFIER", "INDEX", "DOT"):
@@ -868,25 +894,43 @@ class Parser:
         Returns (clean_params, [(name, type_or_None)]) — the second element
         feeds the type checker."""
         self.pos += 1  # LPAREN
-        raw_parts = []
+        parts: list[str] = []
+        cur: list[str] = []
         depth = 1
-        while self.pos < len(self.tokens) and depth:
+        bracket = 0  # depth inside a generic annotation: `Dict[Str, Int]`
+        while self.pos < len(self.tokens):
             tok = self.tokens[self.pos]
             if tok.type == "LPAREN":
                 depth += 1
+                cur.append("(")
             elif tok.type == "RPAREN":
                 depth -= 1
                 if depth == 0:
                     self.pos += 1
                     break
-            elif tok.type == "COMMA" and depth == 1:
-                raw_parts.append(",")
+                cur.append(")")
+            elif tok.type == "LBRACKET":
+                bracket += 1
+                cur.append("[")
+            elif tok.type == "RBRACKET":
+                bracket = max(0, bracket - 1)
+                cur.append("]")
+            elif tok.type == "COMMA" and depth == 1 and bracket == 0:
+                parts.append("".join(cur).strip())
+                cur = []
             elif tok.type == "NEWLINE":
                 pass
+            elif tok.type == "COLON":
+                cur.append(": ")
+            elif tok.type == "ASSIGN":
+                cur.append("=")
             else:
-                raw_parts.append(str(tok.value))
+                cur.append(str(tok.value))
             self.pos += 1
-        raw = " ".join(raw_parts)
+        if "".join(cur).strip():
+            parts.append("".join(cur).strip())
+
+        raw = ", ".join(p for p in parts if p)
         raw = re.sub(r"\s*,\s*", ", ", raw.strip())
 
         # Capture `name: Type` annotations for the type checker BEFORE the
@@ -894,7 +938,7 @@ class Parser:
         # params keep their `*` marker so the checker can exempt them from
         # the mandatory-annotation rule.
         param_types = []
-        for part in raw.split(","):
+        for part in parts:
             part = part.strip()
             if not part:
                 continue

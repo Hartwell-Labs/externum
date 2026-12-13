@@ -194,6 +194,38 @@ obfuscation, runtime guard, unified key format, `drm.ext`, `keygen.ext`,
 
 MIT License — see LICENSE file for details.
 
+## Generic type arguments (`List[T]`, `Dict[K, V]`)
+
+Container annotations may carry their element types. They are erased at
+runtime (both backends execute the same code) but the **static checker uses
+them**, so containers stop being opaque `Any`:
+
+```python
+class Store:
+    def __init__(self):
+        self.ctx: List[Int] = []          # annotated field
+        self.tags: Dict[Str, Int] = {}
+
+def total(xs: List[Int]) -> Int:
+    mut acc: Int = 0
+    for x in xs:                          # x: Int
+        acc += x
+    return acc
+```
+
+Rules the checker applies:
+
+- `List[T][i]` has type `T`; `Dict[K, V][k]` has type `V`.
+- `for x in xs` binds `x: T` for `List[T]` / `Set[T]`; `for k in d` binds
+  `k: K` for `Dict[K, V]`; `for k, v in d` binds `K` and `V`; `for i in range(n)`
+  binds `Int`.
+- Generic arguments are **enforced**: `v: Str = d["a"]` on a `Dict[Str, Int]`
+  is a compile error, exactly like any other type mismatch.
+- An annotation written on the assignment itself (`mut s: Int = 0`) is
+  scoped to that binding — a module-level `s: Any` cannot change its type.
+- A container without arguments (`List`, `Dict`) stays `Any`-typed: the
+  strict rules still apply, but element types are unknown.
+
 ## Hard Mode (`externum run --hard` / `compile --hard`)
 
 The hardcore ruleset turns Externum into a genuinely difficult language:

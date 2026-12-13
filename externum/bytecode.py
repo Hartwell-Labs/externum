@@ -210,6 +210,8 @@ class BytecodeCompiler:
         self.ast = ast
         self.module = BytecodeModule(name=module_name)
         self._current_fn: BytecodeFunction | None = None
+        # names declared `global ...` in the function being compiled
+        self._declared_globals: set[str] = set()
         self._scope_stack: list[dict[str, int]] = [{}]  # name -> stack depth
         self._const_pool: list[Any] = self.module.constants
         self._loop_stack: list[list[int]] = []  # stack of (break_patches)
@@ -313,8 +315,17 @@ class BytecodeCompiler:
         self._scope_stack.pop()
 
     def _resolve(self, name: str) -> tuple[str, int]:
-        """Resolve a variable name. Returns ('local', depth) or ('global', 0)."""
-        for depth in range(len(self._scope_stack) - 1, -1, -1):
+        """Resolve a variable name. Returns ('local', depth) or ('global', 0).
+
+        Inside a function the module scope is *not* an implicit local: a write
+        to a name that also exists at module level creates a local binding
+        (same rule as Python). Reads still fall back to the globals at runtime
+        via LOAD_VAR, and an explicit `global name` declaration keeps the old
+        behaviour. Without this, `mut s: Int` inside a function silently
+        overwrote a module-level `s`.
+        """
+        start = 1 if len(self._scope_stack) > 1 else 0
+        for depth in range(len(self._scope_stack) - 1, start - 1, -1):
             if name in self._scope_stack[depth]:
                 return "local", depth
         return "global", 0
@@ -366,9 +377,8 @@ class BytecodeCompiler:
                 self._compile_expr(rhs)
             self._emit(UNPACK, len(names))
             for name in reversed(names):
-                kind, _ = self._resolve(name)
                 idx = self._add_const(name)
-                if kind == "global":
+                if self._is_global_write(name):
                     self._emit(STORE_GLOBAL, idx)
                 else:
                     self._emit(STORE_VAR, idx)
@@ -399,9 +409,8 @@ class BytecodeCompiler:
             self._emit(LOAD_CONST, self._add_const(None))
         if target.type == "IDENTIFIER":
             name = target.value
-            kind, _ = self._resolve(name)
             idx = self._add_const(name)
-            if kind == "global" or self._current_fn is None:
+            if self._is_global_write(name):
                 self._emit(STORE_GLOBAL, idx)
             else:
                 self._emit(STORE_VAR, idx)
@@ -463,7 +472,7 @@ class BytecodeCompiler:
             # _compile_name, which use the global slot when not inside a
             # function.  Storing to a local here wrote into a frame nothing
             # ever reads (silent infinite loops — issue #21).
-            if kind == "global" or self._current_fn is None:
+            if self._is_global_write(name):
                 self._emit(STORE_GLOBAL, idx)
             else:
                 self._emit(STORE_VAR, idx)
@@ -518,6 +527,8 @@ class BytecodeCompiler:
         old_fn = self._current_fn
         self._current_fn = fn
         old_scope = self._scope_stack
+        old_declared_globals = self._declared_globals
+        self._declared_globals = set()
         self._scope_stack = [{}]
         for a in arg_names:
             self._declare_var(a)
@@ -536,6 +547,7 @@ class BytecodeCompiler:
 
         self._current_fn = old_fn
         self._scope_stack = old_scope
+        self._declared_globals = old_declared_globals
 
         # Emit MAKE_FN at the call site
         fn_idx = len(self.module.functions)
@@ -1014,10 +1026,13 @@ class BytecodeCompiler:
             self._emit(POP)
 
     def _stmt_GLOBAL(self, node: ASTNode):
-        pass  # already handled by scope resolution
+        # `global a, b` — those writes go to the module, everything else is a local
+        for name in str(node.value or "").replace(",", " ").split():
+            self._declared_globals.add(name)
 
     def _stmt_NONLOCAL(self, node: ASTNode):
-        pass
+        for name in str(node.value or "").replace(",", " ").split():
+            self._declared_globals.add(name)
 
     # ── expressions ────────────────────────────────────────────────
     def _compile_expr(self, node: ASTNode):
@@ -1730,6 +1745,8 @@ class BytecodeCompiler:
         old_fn = self._current_fn
         self._current_fn = fn
         old_scope = self._scope_stack
+        old_declared_globals = self._declared_globals
+        self._declared_globals = set()
         self._scope_stack = [{}]
         for a in fn.arg_names:
             self._declare_var(a)
@@ -1740,6 +1757,7 @@ class BytecodeCompiler:
         self._emit(RETURN)
         self._current_fn = old_fn
         self._scope_stack = old_scope
+        self._declared_globals = old_declared_globals
         fn_idx = len(self.module.functions)
         self.module.functions.append(fn)
         self._emit(MAKE_FN, fn_idx)
@@ -1776,15 +1794,21 @@ class BytecodeCompiler:
             self._compile_expr(node.children[0])
 
     # ── helpers ─────────────────────────────────────────────────────
+    def _is_global_write(self, name: str) -> bool:
+        """A write targets module scope only at module level or after `global`.
+
+        Anything else creates a local binding — otherwise `mut s: Int` inside a
+        function would silently overwrite a module-level `s`.
+        """
+        return self._current_fn is None or name in self._declared_globals
+
     def _store_var(self, name: str):
         """Pop the stack into `name`, choosing the global or local slot."""
-        if self._current_fn is None:
-            self._emit(STORE_GLOBAL, self._add_const(name))
-            self._declare_var(name)
-            return
         self._declare_var(name)
-        kind, _ = self._resolve(name)
-        self._emit(STORE_VAR if kind != "global" else STORE_GLOBAL, self._add_const(name))
+        if self._is_global_write(name):
+            self._emit(STORE_GLOBAL, self._add_const(name))
+        else:
+            self._emit(STORE_VAR, self._add_const(name))
 
     def _compile_name(self, name: str):
         kind, _ = self._resolve(name)
