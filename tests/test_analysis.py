@@ -417,6 +417,26 @@ main()
         ns = run_strict(src)
         self.assertIn('3 3', ns['_printed'])
 
+    def test_copy_in_postfix_position(self):
+        """`copy(x).field` and `copy(x)[i]` must run, not reach an undefined name.
+
+        The parser flattens DOT/INDEX to rendered text; a `copy` call inside
+        that text bypassed the call renderer and hit Python as bare `copy`.
+        """
+        src = """
+class Box:
+    def __init__(self):
+        self.n: Int = 7
+
+def main():
+    b: Box = Box()
+    xs: List[Int] = [1, 2]
+    print(copy(b).n, copy(xs)[1])
+main()
+"""
+        ns = run_strict(src)
+        self.assertIn('7 2', ns['_printed'])
+
     def test_scalar_assignment_is_copy(self):
         src = """
 def main():

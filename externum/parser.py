@@ -1512,6 +1512,11 @@ class Parser:
             return f"@{self._node_to_str(node.children[0]) if node.children else ''}"
         if t == "CALL":
             args = ", ".join(self._node_to_str(c) for c in node.children)
+            if node.value == "copy":
+                # copy() is a no-op at runtime (values are reference-based).
+                # DOT/INDEX nodes keep this rendered text, so emitting `copy(x)`
+                # here produced Python that called an undefined `copy` name.
+                return f"({args})" if args else "None"
             return f"{node.value}({args})"
         if t == "KWARG":
             return f"{node.value}={self._node_to_str(node.children[0]) if node.children else 'None'}"
