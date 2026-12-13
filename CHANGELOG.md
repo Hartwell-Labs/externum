@@ -83,6 +83,15 @@ them are fixed.
   VM resolved any name that existed at module scope to the global slot, so
   `mut s: Int` in a function overwrote the module's `s`. Writes now create a
   local binding unless the function declares `global name`.
+- **VM expression splitter ignored bitwise operators** — `| ^ & << >>` were
+  missing from the precedence table and unary `~` was unparsed, so
+  `c ^ self.ctx[0]` never split and the whole text became a name lookup
+  ("undefined global `c ^ self`"). Added with Python's precedence.
+- **VM: a subscript hijacked the whole expression** — the `xs[i]` branch ran
+  before operator splitting, so `c ^ xs[0]` compiled its receiver as `c ^ xs`
+  ("unsupported operand type(s) for ^: 'int' and 'list'"). It now only claims
+  expressions where the subscript is the outermost construct, and attribute
+  receivers are compiled recursively instead of as bare names.
 
 ## [4.4.0] - 2026-11-12 — "Titan"
 

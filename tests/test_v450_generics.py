@@ -190,5 +190,51 @@ class TestBackendParity(unittest.TestCase):
         self.assertEqual(run_vm(src), '1 1')
 
 
+class TestBitwiseExpressions(unittest.TestCase):
+    """Bitwise operators were missing from the VM's expression splitter.
+
+    `^` never split, so `c ^ self.ctx[0]` fell through to a plain name lookup
+    ("undefined global `c ^ self`"), and an earlier subscript branch could
+    grab `xs[0]` out of a larger expression ("unsupported operand type(s)
+    for ^: 'int' and 'list'"). Both backends must agree.
+    """
+
+    def test_bitwise_operators_agree(self):
+        src = "a: Int = 12\nb: Int = 10\nprint(a ^ b, a & b, a | b, a << 2, a >> 2, ~a)\n"
+        expected = "6 8 14 48 3 -13"
+        self.assertEqual(run_strict(src)['_printed'][0], expected)
+        self.assertEqual(run_vm(src), expected)
+
+    def test_precedence_matches_python(self):
+        # `+` binds tighter than `^`: 1 + 2 -> 3, 3 ^ 3 -> 0
+        src = "print(1 + 2 ^ 3)\n"
+        self.assertEqual(run_vm(src), "0")
+        self.assertEqual(run_strict(src)['_printed'][0], "0")
+
+    def test_method_call_on_parenthesised_expression(self):
+        src = (
+            'class A:\n'
+            '    def __init__(self):\n'
+            '        self.ctx: List[Int] = [5]\n'
+            '    def f(self, c: Int) -> Int:\n'
+            '        return 512 - (c ^ self.ctx[0]).bit_count()\n'
+            'a: A = A()\n'
+            'print(a.f(1))\n'
+        )
+        # 1 ^ 5 == 4 -> one bit set -> 512 - 1 == 511
+        self.assertEqual(run_vm(src), "511")
+        self.assertEqual(run_strict(src)['_printed'][0], "511")
+
+    def test_subscript_inside_larger_expression(self):
+        src = "xs: List[Int] = [1, 2, 3]\nprint(xs[0] + xs[1] * xs[2])\n"
+        self.assertEqual(run_vm(src), "7")
+        self.assertEqual(run_strict(src)['_printed'][0], "7")
+
+    def test_subscript_of_attribute(self):
+        src = 'class A:\n    def __init__(self):\n        self.xs: List[Int] = [7, 8]\na: A = A()\nprint(a.xs[1])\n'
+        self.assertEqual(run_vm(src), "8")
+        self.assertEqual(run_strict(src)['_printed'][0], "8")
+
+
 if __name__ == "__main__":
     unittest.main()

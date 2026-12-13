@@ -2033,7 +2033,11 @@ class BytecodeCompiler:
                 self._emit(GET_ATTR, self._add_const(attr))
             return
         # subscript chain: self.counts[key], c.most_common()[0]
-        if expr.endswith("]") and "[" in expr:
+        # Only when the subscript is the OUTERMOST construct. In `c ^ xs[0]`
+        # the operator binds first: taking the `[` branch here made the
+        # receiver `c ^ xs` and the VM failed with "unsupported operand
+        # type(s) for ^: 'int' and 'list'".
+        if expr.endswith("]") and "[" in expr and self._find_top_level_binop(expr) is None:
             self._expr_INDEX(ASTNode("INDEX", value=expr))
             return
         # super().method(args) — resolve the base proxy, then the method.
@@ -2158,27 +2162,57 @@ class BytecodeCompiler:
             self._compile_simple_expr(expr[1:])
             self._emit(NEG)
             return
+        # bitwise not: ~x
+        if expr.startswith("~") and len(expr) > 1:
+            self._compile_simple_expr(expr[1:])
+            self._emit(BITNOT)
+            return
         # not
         if expr.startswith("not "):
             self._compile_simple_expr(expr[4:])
             self._emit(NOT)
             return
-        # attribute access: a.b
+        # indexing: a[i] — resolved BEFORE attribute access, so `self.ctx[0]`
+        # indexes the attribute. Splitting at the last dot first used to turn it
+        # into `_compile_name("self")` + attribute "ctx[0]" ("undefined global").
+        if expr.endswith("]"):
+            open_idx = self._matching_open_bracket(expr, len(expr) - 1)
+            if open_idx > 0:
+                self._compile_simple_expr(expr[:open_idx])
+                self._compile_simple_expr(expr[open_idx + 1 : -1])
+                self._emit(GET_INDEX)
+                return
+        # attribute access: a.b — the attribute must be a plain name, and the
+        # receiver may be any expression (`self.ctx`, `a.b`, `f(x)`)
         if "." in expr:
             parts = expr.rsplit(".", 1)
-            self._compile_name(parts[0])
-            self._emit(GET_ATTR, self._add_const(parts[1]))
-            return
-        # indexing: a[i]  (receiver may itself be a call or a chain)
-        if "[" in expr and expr.endswith("]"):
-            inner = expr[: expr.rfind("[")]
-            idx_expr = expr[expr.rfind("[") + 1 : -1]
-            self._compile_simple_expr(inner)
-            self._compile_simple_expr(idx_expr)
-            self._emit(GET_INDEX)
-            return
+            if parts[1].strip().isidentifier():
+                self._compile_simple_expr(parts[0])
+                self._emit(GET_ATTR, self._add_const(parts[1]))
+                return
         # variable reference (fallback)
         self._compile_name(expr)
+
+    def _matching_open_bracket(self, expr: str, close_idx: int) -> int:
+        """Index of the `[` that matches the `]` at `close_idx`, or -1."""
+        depth = 0
+        quote = None
+        i = close_idx
+        while i >= 0:
+            ch = expr[i]
+            if quote:
+                if ch == quote and (i == 0 or expr[i - 1] != "\\"):
+                    quote = None
+            elif ch in "\"'":
+                quote = ch
+            elif ch == "]":
+                depth += 1
+            elif ch == "[":
+                depth -= 1
+                if depth == 0:
+                    return i
+            i -= 1
+        return -1
 
     def _split_top_level_walrus(self, expr: str) -> "tuple[str, str] | None":
         depth = 0
@@ -2265,12 +2299,21 @@ class BytecodeCompiler:
         Returns (op_str, opcode, position) or None.
         We scan from right to left at the lowest precedence level first
         to ensure correct left-to-right evaluation order."""
+        # Lowest precedence first: the first group that matches wins, so the
+        # order here mirrors Python's (comparisons < `|` < `^` < `&` < shifts
+        # < `+ -` < `* /` < `**`). Bitwise operators used to be missing
+        # entirely, so `c ^ self.ctx[0]` never split and the whole text fell
+        # through to _compile_name ("undefined global `c ^ self`").
         precedence_groups = [
             (1, [("and", AND), ("or", OR)]),
             (2, [("==", EQ), ("!=", NEQ), ("<", LT), (">", GT), ("<=", LTE), (">=", GTE), ("in", IN_OP)]),
-            (3, [("+", ADD), ("-", SUB)]),
-            (4, [("*", MUL), ("//", FLOOR_DIV), ("/", DIV), ("%", MOD)]),
-            (5, [("**", POW)]),
+            (3, [("|", BITOR)]),
+            (4, [("^", BITXOR)]),
+            (5, [("&", BITAND)]),
+            (6, [("<<", LSHIFT), (">>", RSHIFT)]),
+            (7, [("+", ADD), ("-", SUB)]),
+            (8, [("*", MUL), ("//", FLOOR_DIV), ("/", DIV), ("%", MOD)]),
+            (9, [("**", POW)]),
         ]
         for _prec, ops in precedence_groups:
             # Sort by length descending so we match longest first
