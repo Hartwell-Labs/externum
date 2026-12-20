@@ -22,17 +22,75 @@ if _root not in sys.path:
 from externum.vm import VM
 from externum.lexer import Lexer
 from externum.parser import Parser
-from externum.bytecode import BytecodeCompiler
+from externum.bytecode import BytecodeCompiler, BytecodeModule, BytecodeFunction
 from externum.analysis import preprocess, check_or_raise
 
 
 def _compile_source(source: str, module_name: str = '<bootstrap>'):
-    """Compile Externum source to a BytecodeModule."""
+    """Stage-0 compiler (Python): compiles the Externum compiler itself
+    and is the fallback for syntax outside the self-hosted subset."""
     processed, _ = preprocess(source)
     tokens = Lexer(processed).tokenize()
     ast = list(Parser(tokens).parse())
     compiler = BytecodeCompiler(ast, module_name=module_name)
     return compiler.compile()
+
+
+_selfhost = {'vm': None, 'error': None}
+
+
+def _selfhost_vm():
+    """Compile and load the Externum-written compiler (lib/compiler/*.ext)
+    once, using the Python stage-0 compiler. Returns its VM or None."""
+    if _selfhost['vm'] is not None:
+        return _selfhost['vm']
+    if _selfhost['error'] is not None:
+        return None
+    compiler_source = _load_compiler()
+    if not compiler_source:
+        _selfhost['error'] = 'compiler sources not found'
+        return None
+    try:
+        module = _compile_source(compiler_source, module_name='<selfhosted-compiler>')
+        vm = VM()
+        vm.run_module(module)
+        _selfhost['vm'] = vm
+        return vm
+    except Exception as exc:  # pragma: no cover - defensive
+        _selfhost['error'] = str(exc)
+        return None
+
+
+def _compile_selfhosted(source: str, module_name: str = '<main>'):
+    """Compile with the Externum-written compiler. Raises on unsupported code."""
+    vm = _selfhost_vm()
+    if vm is None:
+        raise RuntimeError('self-hosted compiler unavailable: ' + str(_selfhost['error']))
+    processed, _ = preprocess(source)
+    result = vm._call_value(vm._globals['compile_source'], [processed])
+    functions = []
+    for fn in result.functions:
+        functions.append(BytecodeFunction(
+            name=str(fn.name),
+            arg_names=[str(a) for a in fn.arg_names],
+            bytecode=bytearray(fn.bytecode),
+            constants=list(fn.constants),
+        ))
+    return BytecodeModule(
+        name=module_name,
+        bytecode=bytearray(result.bytecode),
+        constants=list(result.constants),
+        functions=functions,
+    )
+
+
+def _compile_module(source: str, module_name: str = '<main>'):
+    """Compile with the self-hosted compiler; fall back to the Python
+    stage-0 compiler for syntax the self-hosted subset does not cover yet."""
+    try:
+        return _compile_selfhosted(source, module_name=module_name), True
+    except Exception:
+        return _compile_source(source, module_name=module_name), False
 
 
 def _load_compiler():
@@ -80,7 +138,7 @@ def main(argv=None):
             sys.exit(1)
         vm = VM(argv=args[1:])
         source = _read_file(args[0])
-        module = _compile_source(source, module_name=args[0])
+        module, _ = _compile_module(source, module_name=args[0])
         vm.run_module(module)
 
     elif cmd == 'vm':
@@ -89,7 +147,7 @@ def main(argv=None):
             sys.exit(1)
         vm = VM(argv=args[1:])
         source = _read_file(args[0])
-        module = _compile_source(source, module_name=args[0])
+        module, _ = _compile_module(source, module_name=args[0])
         vm.run_module(module)
 
     elif cmd == 'compile':
@@ -97,9 +155,10 @@ def main(argv=None):
             print("Error: externum compile requires a file", file=sys.stderr)
             sys.exit(1)
         source = _read_file(args[0])
-        module = _compile_source(source, module_name=args[0])
+        module, native = _compile_module(source, module_name=args[0])
         # Output bytecode
-        print(f"# Compiled {args[0]}: {len(module.bytecode)} bytes, {len(module.constants)} constants")
+        path = 'self-hosted' if native else 'bootstrap-fallback'
+        print(f"# Compiled {args[0]}: {len(module.bytecode)} bytes, {len(module.constants)} constants ({path})")
 
     elif cmd == 'repl':
         _run_repl()
@@ -112,7 +171,7 @@ def main(argv=None):
             sys.exit(1)
         vm = VM(argv=args)
         source = _read_file(ide_path)
-        module = _compile_source(source, module_name='ide.ext')
+        module, _ = _compile_module(source, module_name='ide.ext')
         vm.run_module(module)
 
     elif cmd == 'keygen':
@@ -149,7 +208,7 @@ def main(argv=None):
         if os.path.isfile(cmd):
             vm = VM(argv=args)
             source = _read_file(cmd)
-            module = _compile_source(source, module_name=cmd)
+            module, _ = _compile_module(source, module_name=cmd)
             vm.run_module(module)
         else:
             print(f"Unknown command: {cmd}", file=sys.stderr)
@@ -177,7 +236,7 @@ def _run_repl():
         source = '\n'.join(buffer)
 
         try:
-            module = _compile_source(source, module_name='<repl>')
+            module, _ = _compile_module(source, module_name='<repl>')
             result = vm.run_module(module)
             if result is not None:
                 print(result)

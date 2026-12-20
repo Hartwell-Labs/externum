@@ -1,46 +1,30 @@
-# Externum Compiler — Type Definitions
-# Written in Externum
+# Externum Compiler — Type Definitions (self-hosted)
+# Written in Externum. Plain data structs shared by lexer, parser and compiler.
 
-# ── Token ────────────────────────────────────────────────────────────
 struct Token:
-    type
-    value
+    kind
+    val
     line
-    col
 
-def token_new(type, value, line, col):
-    return Token(type, value, line, col)
-
-def token_repr(tok):
-    return "Token(" + tok.type + ", " + repr(tok.value) + ")"
-
-# ── AST Node ─────────────────────────────────────────────────────────
-struct ASTNode:
-    type
-    value
+struct Node:
+    kind
+    val
     children
 
-def ast_new(type, value, children):
-    return ASTNode(type, value, children)
+struct FunctionCode:
+    name
+    arg_names
+    bytecode
+    constants
 
-def ast_leaf(type, value):
-    return ASTNode(type, value, [])
+struct ModuleCode:
+    name
+    bytecode
+    constants
+    functions
 
-# ── Source Location ──────────────────────────────────────────────────
-struct SourceLocation:
-    file
-    line
-    col
+def token_new(kind, val, line):
+    return Token(kind, val, line)
 
-# ── Error types ──────────────────────────────────────────────────────
-struct CompileError:
-    message
-    location
-
-def error_new(msg, loc=None):
-    return CompileError(msg, loc)
-
-def error_msg(err):
-    if err.location:
-        return err.location.file + ":" + str(err.location.line) + ":" + str(err.location.col) + ": " + err.message
-    return err.message
+def node_new(kind, val, children):
+    return Node(kind, val, children)

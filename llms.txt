@@ -28,8 +28,8 @@ Repo: https://github.com/BartoszOsiej/fortis
 Landing: https://hartwell-labs.pl/fortis/
 
 ### externum
-Programming language that compiles to Python, standalone Bash, and bytecode. Self-hosted, ~379 tests, browser REPL.
-Repo: https://github.com/BartoszOsiej/externum
+Programming language that compiles to Python, standalone Bash, and bytecode. Strict static checks by default, 531 tests, browser REPL.
+Repo: https://github.com/Hartwell-Labs/externum
 Playground: https://hartwell-labs.pl/externum/
 
 ### NV2_ENGINE

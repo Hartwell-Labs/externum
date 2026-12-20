@@ -103,64 +103,128 @@ class Compiler:
         """struct Name { field: Type, ... } → Python @dataclass-like class."""
         name = node.value
         fields = []
+        methods = []
         for child in node.children:
             if child.type == "FIELD":
                 fname = child.value
                 ftype = child.children[0].value if child.children and child.children[0].type == "TYPE" else "Any"
-                fields.append((fname, ftype))
+                default = child.children[1] if len(child.children) > 1 else None
+                fields.append((fname, ftype, default))
+            elif child.type == "FUNCTION":
+                methods.append(child)
         self.output["python"].append(f"{self._i()}class {name}:")
         self.indent += 1
-        params = ", ".join(f"{fn}: {ft}" for fn, ft in fields)
+        params = ", ".join(
+            f"{fn}: {ft}" + (f" = {self._value_to_str(d)}" if d is not None else "") for fn, ft, d in fields
+        )
         self.output["python"].append(f"{self._i()}def __init__(self{', ' + params if params else ''}):")
         self.indent += 1
-        for fn, ft in fields:
+        for fn, ft, _ in fields:
             self.output["python"].append(f"{self._i()}self.{fn} = {fn}")
         self.indent -= 1
+        for method in methods:
+            self._compile_node(method)
         self.output["python"].append(f"{self._i()}def __repr__(self):")
         self.indent += 1
-        field_reprs = ", ".join(f"{fn}={{self.{fn}!r}}" for fn, _ in fields)
+        field_reprs = ", ".join(f"{fn}={{self.{fn}!r}}" for fn, _, _ in fields)
         self.output["python"].append(f"{self._i()}return f'{name}({field_reprs})'")
         self.indent -= 1
         self.indent -= 1
 
     def _compile_ENUM(self, node: ASTNode):
         """enum Name: Variant(T), Variant2 → Python class whose variants are
-        values *and* constructors (`Color.Red` / `Color.Red()`)."""
+        values *and* constructors (`Color.Red` / `Color.Red()`).
+
+        Payload fields may be named (`Rect(w: Int, h: Int)`) and are exposed
+        as attributes (`r.w`); `.data` remains available.
+        """
         name = node.value
-        self.output["python"].append(f"{self._i()}class {name}:")
+        out = self.output["python"]
+        i = self._i
+        out.append(f"{i()}class {name}:")
         self.indent += 1
-        self.output["python"].append(f"{self._i()}class _Variant:")
+        out.append(f"{i()}class _Variant:")
         self.indent += 1
-        self.output["python"].append(f"{self._i()}def __init__(self, name, data=None):")
+        out.append(f"{i()}def __init__(self, name, data=None, fields=()):")
         self.indent += 1
-        self.output["python"].append(f"{self._i()}self.name = name")
-        self.output["python"].append(f"{self._i()}self.data = data")
+        out.append(f"{i()}self.name = name")
+        out.append(f"{i()}self.data = data")
+        out.append(f"{i()}self.fields = fields")
         self.indent -= 1
-        self.output["python"].append(f"{self._i()}def __call__(self, data=None):")
+        out.append(f"{i()}def __call__(self, *args, **kwargs):")
         self.indent += 1
-        self.output["python"].append(f"{self._i()}return {name}._Variant(self.name, data)")
+        out.append(f"{i()}fields = self.fields")
+        out.append(f"{i()}if not fields:")
+        self.indent += 1
+        out.append(f"{i()}data = args[0] if args else kwargs.get('data', None)")
+        out.append(f"{i()}return {name}._Variant(self.name, data)")
         self.indent -= 1
-        self.output["python"].append(f"{self._i()}def __eq__(self, other):")
+        out.append(f"{i()}names = [(f or self.name.lower()) for f in fields]")
+        out.append(f"{i()}values = [None] * len(names)")
+        out.append(f"{i()}for idx, val in enumerate(args[:len(names)]):")
         self.indent += 1
-        self.output["python"].append(
-            f"{self._i()}return isinstance(other, {name}._Variant) and (self.name, self.data) == (other.name, other.data)"
+        out.append(f"{i()}values[idx] = val")
+        self.indent -= 1
+        out.append(f"{i()}for key, val in kwargs.items():")
+        self.indent += 1
+        out.append(f"{i()}if key not in names:")
+        self.indent += 1
+        out.append(
+            f"{i()}raise TypeError(f'variant {{self.name!r}} has no field {{key!r}}')"
         )
         self.indent -= 1
-        self.output["python"].append(f"{self._i()}def __hash__(self):")
-        self.indent += 1
-        self.output["python"].append(f"{self._i()}return hash((self.name, repr(self.data)))")
+        out.append(f"{i()}values[names.index(key)] = val")
         self.indent -= 1
-        self.output["python"].append(f"{self._i()}def __repr__(self):")
+        out.append(f"{i()}data = values[0] if len(values) == 1 else tuple(values)")
+        out.append(f"{i()}return {name}._Variant(self.name, data, fields)")
+        self.indent -= 1
+        out.append(f"{i()}def __getattr__(self, name):")
         self.indent += 1
-        self.output["python"].append(
-            f"{self._i()}return f'{name}.{{self.name}}({{self.data!r}})' if self.data is not None else f'{name}.{{self.name}}'"
+        out.append(f"{i()}fields = self.fields")
+        out.append(f"{i()}if name in fields:")
+        self.indent += 1
+        out.append(f"{i()}idx = fields.index(name)")
+        out.append(f"{i()}return self.data if len(fields) == 1 else self.data[idx]")
+        self.indent -= 1
+        out.append(f"{i()}if len(fields) == 1 and fields[0] == '' and name == self.name.lower():")
+        self.indent += 1
+        out.append(f"{i()}return self.data")
+        self.indent -= 1
+        out.append(f"{i()}if not fields and name == self.name.lower():")
+        self.indent += 1
+        out.append(f"{i()}return self.data")
+        self.indent -= 1
+        out.append(
+            f"{i()}raise AttributeError(f'enum variant {{self.name!r}} has no field {{name!r}}')"
+        )
+        self.indent -= 1
+        out.append(f"{i()}def __eq__(self, other):")
+        self.indent += 1
+        out.append(
+            f"{i()}return isinstance(other, {name}._Variant) and (self.name, self.data) == (other.name, other.data)"
+        )
+        self.indent -= 1
+        out.append(f"{i()}def __hash__(self):")
+        self.indent += 1
+        out.append(f"{i()}return hash((self.name, repr(self.data)))")
+        self.indent -= 1
+        out.append(f"{i()}def __repr__(self):")
+        self.indent += 1
+        out.append(
+            f"{i()}return f'{name}.{{self.name}}({{self.data!r}})' if self.data is not None else f'{name}.{{self.name}}'"
         )
         self.indent -= 1
         self.indent -= 1
         for child in node.children:
             if child.type == "VARIANT":
                 vname = child.value
-                self.output["python"].append(f"{self._i()}{vname} = _Variant('{vname}')")
+                fields = []
+                for fc in child.children or []:
+                    if fc.type == "VARIANT_FIELD":
+                        fields.append(str(fc.value or ""))
+                    elif fc.type == "TYPE":
+                        fields.append("")
+                out.append(f"{i()}{vname} = _Variant('{vname}', fields={tuple(fields)!r})")
         self.indent -= 1
 
     def _compile_MOD(self, node: ASTNode):
@@ -238,9 +302,15 @@ class Compiler:
                 params = ""
                 if child.children and child.children[0].type == "PARAMS":
                     params = child.children[0].value
+                body = child.children[1:]
+                has_body = any(c.type != "PASS" for c in body)
                 self.output["python"].append(f"{self._i()}def {child.value}({params}):")
                 self.indent += 1
-                self.output["python"].append(f'{self._i()}raise NotImplementedError("trait method {child.value}")')
+                if has_body:
+                    for stmt in body:
+                        self._compile_node(stmt)
+                else:
+                    self.output["python"].append(f'{self._i()}raise NotImplementedError("trait method {child.value}")')
                 self.indent -= 1
         self.indent -= 1
         self.output["python"].append(f'{self._i()}_ext_traits["{name}"] = {name}')
@@ -252,6 +322,13 @@ class Compiler:
             if child.type == "FUNCTION":
                 self._compile_node(child)
                 self.output["python"].append(f"{self._i()}{cls}.{child.value} = {child.value}")
+        # Inherit trait default methods the impl does not override.
+        self.output["python"].append(
+            f"{self._i()}for _m in [m for m in dir({trait}) if not m.startswith('__')]:"
+        )
+        self.indent += 1
+        self.output["python"].append(f"{self._i()}if not hasattr({cls}, _m): setattr({cls}, _m, getattr({trait}, _m))")
+        self.indent -= 1
         self.output["python"].append(f'{self._i()}_ext_impls[("{trait}", "{cls}")] = True')
 
     def _compile_MATCH(self, node: ASTNode):
@@ -390,6 +467,8 @@ class Compiler:
         params = ""
         if node.children and node.children[0].type == "PARAMS":
             params = node.children[0].value
+        for dec in getattr(node, "decorators", []) or []:
+            self.output["python"].append(f"{self._i()}@{dec}")
         self.output["python"].append(f"{self._i()}def {node.value}({params}):")
         self.indent += 1
         body = node.children[1:]
@@ -576,10 +655,19 @@ class Compiler:
             self.output["python"].append(f"{self._i()}yield")
 
     def _compile_RAISE(self, node: ASTNode):
-        if node.children:
+        if len(node.children) > 1:
+            self.output["python"].append(
+                f"{self._i()}raise {self._value_to_str(node.children[0])} from {self._value_to_str(node.children[1])}"
+            )
+        elif node.children:
             self.output["python"].append(f"{self._i()}raise {self._value_to_str(node.children[0])}")
         else:
             self.output["python"].append(f"{self._i()}raise")
+
+    def _compile_MULTI(self, node: ASTNode):
+        """Chained assignment `a = b = 5` — one statement per target."""
+        for child in node.children:
+            self._compile_node(child)
 
     def _compile_ASSERT(self, node: ASTNode):
         if len(node.children) > 1:

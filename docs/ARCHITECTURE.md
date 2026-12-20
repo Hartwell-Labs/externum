@@ -2,7 +2,13 @@
 
 ## Overview
 
-Externum is a general-purpose programming language with its own lexer, parser, bytecode compiler, and virtual machine. It supports both a **Python transpiler** backend (for rapid development) and a **native bytecode VM** backend (for performance).
+Externum is a general-purpose programming language with its own lexer, parser,
+bytecode compiler, and virtual machine. It supports both a **Python transpiler**
+backend (for rapid development) and a **native bytecode VM** backend.
+
+The reference implementation is pure Python 3.10+ with zero dependencies.
+The standard library (`lib/*.ext`), the TUI IDE (`lib/ide.ext`) and the tools
+(`tools/*.ext`) are written in Externum.
 
 ## Compilation Pipeline
 
@@ -12,33 +18,33 @@ Source Code (.ext)
        ▼
 ┌─────────────┐
 │    Lexer     │  Tokenization (keywords, strings, numbers, operators)
-│  lexer.rs   │
+│  lexer.py    │
 └──────┬──────┘
-       │ Vec<Token>
+       │ tokens
        ▼
 ┌─────────────┐
 │    Parser    │  Recursive descent with precedence climbing
-│  parser.rs  │  → AST (Abstract Syntax Tree)
+│  parser.py   │  → AST
 └──────┬──────┘
-       │ Vec<ASTNode>
+       │ AST
        ▼
 ┌─────────────┐
-│  Preprocessor│  Macro expansion, import resolution
-│ analysis.rs │
+│ Preprocessor │  Macro expansion, `comptime` lowering
+│ analysis.py  │
 └──────┬──────┘
-       │ Vec<ASTNode>
+       │ AST
        ▼
 ┌─────────────────────────────────────────┐
 │              Backend Switch              │
 ├───────────────────┬─────────────────────┤
 │                   │                     │
 │  Python Backend   │  Bytecode Backend   │
-│  runtime/         │  bytecode.rs        │
+│  compiler.py      │  bytecode.py        │
 │  Transpile AST →  │  Compile AST →      │
 │  Python source    │  EXBC bytecode      │
 │       │           │       │             │
 │       ▼           │       ▼             │
-│  exec() Python    │  VM (vm.rs)         │
+│  exec() Python    │  VM (vm.py)         │
 │                   │  Execute bytecode   │
 └───────────────────┴─────────────────────┘
 ```
@@ -47,117 +53,103 @@ Source Code (.ext)
 
 ```
 externum/
-├── src/
-│   ├── lib.rs           # Library root
-│   ├── main.rs          # CLI entry point (__main__.py)
-│   ├── lexer.rs         # Tokenizer
-│   ├── parser.rs        # Recursive descent parser
-│   ├── analysis.rs      # Preprocessor (macros, imports)
-│   ├── ast.rs           # AST node definitions
-│   ├── bytecode.rs      # Bytecode compiler (AST → EXBC)
-│   ├── vm.rs            # Virtual machine (EXBC executor)
-│   ├── runtime/         # Python transpiler backend
-│   │   ├── __init__.py  # Runtime class
-│   │   ├── _finder.py   # Import finder
-│   │   └── transpiler.py# AST → Python code generator
-│   └── ide/             # TUI IDE
-│       ├── __init__.py
-│       ├── buffer.py    # Text buffer
-│       ├── editor.py    # Editor logic
-│       └── ui.py        # Terminal UI
-├── lib/
-│   └── compiler/        # Externum-written compiler
-│       ├── types.ext
-│       ├── tokens.ext
-│       ├── lexer.ext
-│       ├── parser.ext
-│       └── compiler.ext
-├── bin/
-│   └── externum         # Bootstrap script (Python → Externum)
-├── tests/
-│   ├── test_*.py        # Unit tests (307+)
-│   └── test_smoke.py    # Language feature smoke tests
-└── examples/
-    └── *.ext            # Example programs
+├── lexer.py          # Tokenizer (indentation-aware, bash, f-strings)
+├── parser.py         # Recursive descent parser → AST
+├── bytecode.py       # Bytecode compiler (EXBC) + .exbc artifact I/O
+├── vm.py             # Stack-based bytecode VM
+├── compiler.py       # Python transpiler
+├── bash_backend.py   # Standalone Bash backend
+├── typesys.py        # Strict static checker + ownership analysis
+├── analysis.py       # Macro expansion, `comptime`, check pipeline
+├── drm.py            # License keys, watermark, tamper detection
+├── translate.py      # Python/Rust → Externum translator
+├── diagnostics.py    # Source snippets for errors
+├── runtime/          # Runtime: exec, .ext module loader, REPL, rtlib
+├── __main__.py       # CLI: run, repl, compile, keygen, check, vm, ide, translate
+lib/
+├── compiler/         # Work-in-progress self-hosted compiler prototype
+├── drm.ext, fs.ext, geometry.ext, ide.ext, jsonx.ext,
+├── mathx.ext, net.ext, strings.ext, structs.ext
+bin/
+└── externum          # Bootstrap script
+tools/                # Externum-written tooling
+examples/             # hello, calc, pokedex, hardcore, titan_tour
+tests/                # 492 unit tests
+docs/WIKI.md          # Language specification
 ```
 
 ## Key Components
 
-### Lexer (`lexer.rs`)
-- Tokenizes source into `Token` structs
-- Supports: keywords, identifiers, strings (with interpolation), numbers (int/float/hex/binary/octal), operators, comments
-- 50+ token types
+### Lexer (`externum/lexer.py`)
+- Bracket-aware indentation, keywords, identifiers, strings and f-strings,
+  numbers (int/float/hex/binary/octal), operators, comments, inline Bash.
 
-### Parser (`parser.rs`)
-- Recursive descent with precedence climbing
-- Handles: expressions, statements, blocks, classes, traits, enums, pattern matching, comprehensions, f-strings, try/except, with-statement, generators, macros
-- Produces structured `ASTNode` tree
+### Parser (`externum/parser.py`)
+- Recursive descent with precedence climbing.
+- Expressions, statements, classes, traits, structs, enums, match/case,
+  comprehensions, f-strings, try/except, with, generators, macros,
+  `let`/`mut`/`const` declarations, type annotations.
 
-### Bytecode Compiler (`bytecode.rs`)
-- Compiles AST to EXBC bytecode format
-- 80+ opcodes: arithmetic, jumps, closures, classes, patterns, exceptions, imports
-- Supports: pipe operator `|>`, defer, generators, manual memory (`alloc`/`free`)
+### Bytecode Compiler (`externum/bytecode.py`)
+- Compiles AST to EXBC bytecode (stack-based, ~80 opcodes).
+- Serializes/loads `.exbc` artifacts with embedded local modules.
 
-### Virtual Machine (`vm.rs`)
-- Stack-based bytecode interpreter
-- Features: closures, classes, inheritance, pattern matching, exceptions, imports
-- Algebraic types: `Result`, `Option`, `Ok`, `Err`, `Some`
-- Concurrency: `spawn`, `chan`, `send`, `recv`
+### Virtual Machine (`externum/vm.py`)
+- Stack-based bytecode interpreter: closures, classes, inheritance,
+  pattern matching, exceptions, imports, generators, concurrency, `defer`.
 
-### Python Transpiler (`runtime/`)
-- Transpiles Externum AST to Python source code
-- Used for rapid development and testing
-- Supports all language features including comprehensions, f-strings, try/except
+### Type Checker (`externum/typesys.py`)
+- Runs by default on `run` / `compile` / `vm`; `--no-check` opts out.
+- Mandatory declarations, static types, immutability (`mut`), move semantics,
+  ownership (`alloc`/`free`), trait conformance, `unsafe` escape hatch.
+
+### Python Transpiler (`externum/compiler.py` + `externum/runtime/`)
+- Transpiles the AST to Python source and executes it in-process.
+- Default backend for `externum run`; `--backend vm` selects the bytecode VM.
 
 ## Data Flow
 
 ### Compilation (Bytecode Backend)
 ```
-Tokenize → Parse → Preprocess → Compile → Link → Execute
-   │          │          │           │        │       │
-   │          │          │           │        │       └─ VM runs EXBC
-   │          │          │           │        └─ Constants, bytecode
-   │          │          │           └─ BytecodeModule
-   │          │          └─ Macros expanded, imports resolved
-   │          └─ AST tree
-   └─ Token stream
+Preprocess → Tokenize → Parse → Check → Compile → Execute
 ```
 
 ### Execution (Python Backend)
 ```
-Tokenize → Parse → Preprocess → Transpile → exec()
-   │          │          │           │          │
-   │          │          │           │          └─ Python executes
-   │          │          │           └─ Python source code
-   │          │          └─ Macros expanded
-   │          └─ AST tree
-   └─ Token stream
+Preprocess → Tokenize → Parse → Check → Transpile → exec()
 ```
 
 ## Self-Hosting
 
-Externum has a self-hosted compiler written in Externum itself:
+`lib/compiler/` is the Externum-written compiler (`types.ext`, `lexer.ext`,
+`parser.ext`, `compiler.ext`). It targets the current EXBC bytecode format:
 
-1. **Bootstrap** (`bin/externum`): ~200 lines of Python that sets up the VM
-2. **Lexer** (`lib/compiler/lexer.ext`): Written in Externum
-3. **Parser** (`lib/compiler/parser.ext`): Written in Externum
-4. **Compiler** (`lib/compiler/compiler.ext`): Written in Externum
+- lexer with INDENT/DEDENT, strings, numbers (dec/hex/bin/oct), operators;
+- parser for declarations (`let`/`mut`/`const`/`x: Type = ...`), expressions,
+  calls, `def`/`return`, `if`/`elif`/`else`, `while`, `for`/`break`/`continue`,
+  classes/methods, lists/tuples/dicts, indexing, attributes, `+=`;
+- bytecode emitter producing `ModuleCode` / `FunctionCode` plain data.
 
-The bootstrap loads the Externum compiler, which compiles user programs to bytecode.
+`bin/externum` is the minimal Python bootstrap:
+
+1. The Python stage-0 compiler compiles the Externum compiler itself and runs it
+   on the VM once.
+2. `_compile_module()` calls the Externum compiler's `compile_source()` and
+   adapts its output to `BytecodeModule` / `BytecodeFunction`.
+3. If the program uses syntax outside the current self-hosted subset (imports,
+   exceptions, f-strings, comprehensions, structs/enums, bash blocks, ...), the bootstrap falls
+   back to the Python reference compiler. `externum compile` reports which path
+   was used (`self-hosted` or `bootstrap-fallback`).
+
+The same fallback keeps `externum run`, `vm`, `compile`, `repl` and `ide`
+working for the full language. Expanding the self-hosted subset is ongoing work.
 
 ## Testing Strategy
 
-- **307+ unit tests**: Lexer, parser, compiler, VM, runtime
-- **29 smoke tests**: Language features (arithmetic → imports)
-- **12 VM tests**: Bytecode execution
-- **CI/CD**: 12-stage pipeline (lint, typecheck, tests, VM, self-hosted, integration, security, typos, build, Docker, docs, smoke)
+- **unit tests**: lexer, parser, compiler, VM, runtime, DRM, translator
+- **smoke tests**: language features (arithmetic → imports)
+- **VM tests**: bytecode execution and backend parity
+- **CI/CD**: lint, typecheck, unit tests, VM tests, self-hosted, integration,
+  security, typos, build, Docker, docs, smoke test
 
-## Performance
-
-| Operation | Time |
-|-----------|------|
-| Lexer (1KB) | ~50μs |
-| Parser (1KB) | ~100μs |
-| Bytecode compile (1KB) | ~80μs |
-| VM execute (1KB) | ~200μs |
-| Python transpile (1KB) | ~150μs |
+Run locally: `python3 -m pytest -q` (492 tests).

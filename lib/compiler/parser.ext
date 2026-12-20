@@ -1,650 +1,1146 @@
-# Externum Compiler — Parser
-# Written in Externum itself
+# Externum Compiler — Parser (self-hosted)
+# Written in Externum. Builds a Node tree from the Token list.
 
-# ── parser state ─────────────────────────────────────────────────────
-struct ParserState:
-    tokens
+struct PState:
+    toks
     pos
-    annotations
-    signatures
-    traits
-    impls
-    mutable
 
-def parser_new(tokens):
-    return ParserState(tokens, 0, [], [], [], [], [])
+def parser_new(toks):
+    return PState(toks, 0)
 
-def current(ps):
-    if ps.pos < len(ps.tokens):
-        return ps.tokens[ps.pos]
-    return Token("EOF", "", 0, 0)
+def p_cur(ps):
+    if ps.pos < len(ps.toks):
+        return ps.toks[ps.pos]
+    return Token("EOF", "", 0)
 
-def peek_type(ps):
-    return current(ps).type
+def p_next(ps):
+    if ps.pos + 1 < len(ps.toks):
+        return ps.toks[ps.pos + 1]
+    return Token("EOF", "", 0)
 
-def peek_value(ps):
-    return current(ps).value
+def p_next_at(ps, off):
+    if ps.pos + off < len(ps.toks):
+        return ps.toks[ps.pos + off]
+    return Token("EOF", "", 0)
 
-def advance(ps):
-    let tok = current(ps)
+def p_kind(ps):
+    return p_cur(ps).kind
+
+def p_val(ps):
+    return p_cur(ps).val
+
+def p_adv(ps):
+    let t = p_cur(ps)
     ps.pos = ps.pos + 1
-    return tok
+    return t
 
-def expect(ps, type):
-    let tok = current(ps)
-    if tok.type != type:
-        raise RuntimeError("Expected " + type + " got " + tok.type + " at line " + str(tok.line))
-    return advance(ps)
+def p_skip_nl(ps):
+    while p_kind(ps) == "NEWLINE":
+        p_adv(ps)
 
-def match(ps, type):
-    if current(ps).type == type:
-        return advance(ps)
-    return None
+def p_expect_kind(ps, kind):
+    let t = p_cur(ps)
+    if t.kind != kind:
+        raise RuntimeError("Parse error: expected " + kind + " got " + t.kind + " (" + str(t.val) + ") at line " + str(t.line))
+    ps.pos = ps.pos + 1
+    return t
 
-def skip_newlines(ps):
-    while peek_type(ps) == "NEWLINE":
-        advance(ps)
+def p_expect_val(ps, val):
+    let t = p_cur(ps)
+    if t.kind != "OP" or t.val != val:
+        raise RuntimeError("Parse error: expected " + val + " got " + str(t.val) + " at line " + str(t.line))
+    ps.pos = ps.pos + 1
+    return t
 
-# ── precedence table ─────────────────────────────────────────────────
-def get_precedence(op):
-    if op == "or":
-        return 2
-    if op == "and":
-        return 3
-    if op == "not":
-        return 4
-    if op == "in" or op == "is":
-        return 5
-    if op == "<" or op == ">" or op == "<=" or op == ">=":
-        return 6
-    if op == "==" or op == "!=":
-        return 7
-    if op == "|":
-        return 8
-    if op == "^":
-        return 9
-    if op == "&":
-        return 10
-    if op == "<<" or op == ">>":
-        return 11
-    if op == "+" or op == "-":
-        return 12
-    if op == "*" or op == "/" or op == "%" or op == "//":
-        return 13
-    if op == "**":
-        return 14
-    return 0
+def p_match_kind(ps, kind):
+    if p_kind(ps) == kind:
+        ps.pos = ps.pos + 1
+        return True
+    return False
 
-# ── parse primary expression ─────────────────────────────────────────
-def parse_primary(ps):
-    let tok = current(ps)
-    let t = tok.type
+def p_match_val(ps, val):
+    if p_kind(ps) == "OP" and p_val(ps) == val:
+        ps.pos = ps.pos + 1
+        return True
+    return False
 
-    # number
-    if t == "NUMBER" or t == "HEX_NUMBER" or t == "BINARY_NUMBER" or t == "OCTAL_NUMBER":
-        advance(ps)
-        return ast_leaf("NUMBER", tok.value)
+def p_is_kw(ps, kw):
+    return p_kind(ps) == "IDENT" and p_val(ps) == kw
 
-    # string
-    if t == "STRING":
-        advance(ps)
-        return ast_leaf("STRING", tok.value)
+def p_match_kw(ps, kw):
+    if p_is_kw(ps, kw):
+        ps.pos = ps.pos + 1
+        return True
+    return False
 
-    # char
-    if t == "CHAR":
-        advance(ps)
-        return ast_leaf("CHAR", tok.value)
+def p_expect_kw(ps, kw):
+    if not p_is_kw(ps, kw):
+        let t = p_cur(ps)
+        raise RuntimeError("Parse error: expected " + kw + " got " + str(t.val) + " at line " + str(t.line))
+    ps.pos = ps.pos + 1
 
-    # True/False/None
-    if t == "TRUE":
-        advance(ps)
-        return ast_leaf("BOOL", "True")
-    if t == "FALSE":
-        advance(ps)
-        return ast_leaf("BOOL", "False")
-    if t == "NONE":
-        advance(ps)
-        return ast_leaf("NONE", "None")
+# ── expressions ──────────────────────────────────────────────────────
+def p_expr(ps):
+    let first = p_or(ps)
+    if p_is_kw(ps, "if"):
+        p_adv(ps)
+        let cond = p_or(ps)
+        p_expect_kw(ps, "else")
+        let other = p_expr(ps)
+        return Node("TERNARY", "", [cond, first, other])
+    return first
 
-    # identifier
-    if t == "IDENTIFIER" or t == "BUILTIN" or t == "SELF" or t == "OPEN":
-        advance(ps)
-        let node = ast_leaf("IDENTIFIER", tok.value)
-        return parse_postfix(ps, node)
-
-    # parenthesized expression
-    if t == "LPAREN":
-        advance(ps)
-        let expr = parse_expression(ps)
-        expect(ps, "RPAREN")
-        return parse_postfix(ps, expr)
-
-    # list literal
-    if t == "LBRACKET":
-        advance(ps)
-        let items = []
-        if peek_type(ps) != "RBRACKET":
-            items = items + [parse_expression(ps)]
-            while peek_type(ps) == "COMMA":
-                advance(ps)
-                if peek_type(ps) == "RBRACKET":
-                    break
-                items = items + [parse_expression(ps)]
-        expect(ps, "RBRACKET")
-        return ASTNode("LIST", str(items), items)
-
-    # dict literal
-    if t == "LBRACE":
-        advance(ps)
-        let pairs = []
-        if peek_type(ps) != "RBRACE":
-            let key = parse_expression(ps)
-            expect(ps, "COLON")
-            let val = parse_expression(ps)
-            pairs = pairs + [ASTNode("PAIR", "", [key, val])]
-            while peek_type(ps) == "COMMA":
-                advance(ps)
-                if peek_type(ps) == "RBRACE":
-                    break
-                key = parse_expression(ps)
-                expect(ps, "COLON")
-                val = parse_expression(ps)
-                pairs = pairs + [ASTNode("PAIR", "", [key, val])]
-        expect(ps, "RBRACE")
-        return ASTNode("DICT", "{}", pairs)
-
-    # unary operators
-    if t == "MINUS":
-        advance(ps)
-        let operand = parse_primary(ps)
-        return ASTNode("UNARY", "-", [operand])
-    if t == "NOT":
-        advance(ps)
-        let operand = parse_primary(ps)
-        return ASTNode("UNARY", "not", [operand])
-    if t == "TILDE":
-        advance(ps)
-        let operand = parse_primary(ps)
-        return ASTNode("UNARY", "~", [operand])
-
-    raise RuntimeError("Unexpected token: " + t + " " + tok.value + " at line " + str(tok.line))
-
-# ── parse postfix (calls, indexing, dot) ─────────────────────────────
-def parse_postfix(ps, node):
-    while True:
-        let t = peek_type(ps)
-
-        # function call
-        if t == "LPAREN":
-            advance(ps)
-            let args = []
-            if peek_type(ps) != "RPAREN":
-                args = args + [parse_expression(ps)]
-                while peek_type(ps) == "COMMA":
-                    advance(ps)
-                    if peek_type(ps) == "RPAREN":
-                        break
-                    args = args + [parse_expression(ps)]
-            expect(ps, "RPAREN")
-            node = ASTNode("CALL", node.value, [node] + args)
-
-        # indexing
-        elif t == "LBRACKET":
-            advance(ps)
-            let index = parse_expression(ps)
-            # check for slice
-            let slice_end = None
-            if peek_type(ps) == "COLON":
-                advance(ps)
-                if peek_type(ps) != "RBRACKET":
-                    slice_end = parse_expression(ps)
-            expect(ps, "RBRACKET")
-            if slice_end != None:
-                node = ASTNode("SLICE", "", [node, index, slice_end])
-            else:
-                node = ASTNode("INDEX", "", [node, index])
-
-        # dot access
-        elif t == "DOT":
-            advance(ps)
-            let attr = expect(ps, "IDENTIFIER")
-            node = ASTNode("DOT", attr.value, [node])
-
-        else:
-            break
-
-    return node
-
-# ── parse expression with precedence climbing ────────────────────────
-def parse_expression(ps, min_prec):
-    if min_prec == None:
-        min_prec = 0
-
-    let left = parse_primary(ps)
-
-    while True:
-        let tok = current(ps)
-        let t = tok.type
-
-        # assignment
-        if t == "ASSIGN":
-            advance(ps)
-            let val = parse_expression(ps, 0)
-            return ASTNode("ASSIGN", "", [left, val])
-
-        # augmented assignment
-        if t == "+=" or t == "-=" or t == "*=" or t == "/=" or t == "%=":
-            let op = tok.value
-            advance(ps)
-            let val = parse_expression(ps, 0)
-            return ASTNode("AUG_ASSIGN", op, [left, val])
-
-        # check if it's a binary operator
-        let op_val = tok.value
-        let prec = get_precedence(op_val)
-        if prec <= 0:
-            break
-        if prec < min_prec:
-            break
-
-        advance(ps)
-        let right = parse_expression(ps, prec + 1)
-        left = ASTNode("BINOP", op_val, [left, right])
-
+def p_or(ps):
+    let left = p_and(ps)
+    while p_is_kw(ps, "or") or (p_kind(ps) == "OP" and p_val(ps) == "||"):
+        p_adv(ps)
+        let right = p_and(ps)
+        left = Node("BINOP", "or", [left, right])
     return left
 
-def parse_expr(ps):
-    return parse_expression(ps, 0)
+def p_and(ps):
+    let left = p_not(ps)
+    while p_is_kw(ps, "and") or (p_kind(ps) == "OP" and p_val(ps) == "&&"):
+        p_adv(ps)
+        let right = p_not(ps)
+        left = Node("BINOP", "and", [left, right])
+    return left
 
-# ── parse statement ──────────────────────────────────────────────────
-def parse_statement(ps):
-    let tok = current(ps)
-    let t = tok.type
-    skip_newlines(ps)
+def p_not(ps):
+    if p_is_kw(ps, "not"):
+        p_adv(ps)
+        return Node("UNOP", "not", [p_not(ps)])
+    return p_cmp(ps)
 
-    # def (function)
-    if t == "DEF":
-        return parse_def(ps)
+def p_cmp_op(ps):
+    if p_kind(ps) != "OP" and not p_is_kw(ps, "in") and not p_is_kw(ps, "is"):
+        return ""
+    if p_kind(ps) == "OP":
+        let v = p_val(ps)
+        if v == "==" or v == "!=" or v == "<" or v == ">" or v == "<=" or v == ">=":
+            p_adv(ps)
+            return v
+        if v == "≈":
+            p_adv(ps)
+            return "=="
+        if v == "≠":
+            p_adv(ps)
+            return "!="
+        return ""
+    if p_is_kw(ps, "in"):
+        p_adv(ps)
+        return "in"
+    if p_is_kw(ps, "is"):
+        p_adv(ps)
+        if p_is_kw(ps, "not"):
+            p_adv(ps)
+            return "is not"
+        return "is"
+    return ""
 
-    # class
-    if t == "CLASS":
-        return parse_class(ps)
+def p_cmp(ps):
+    let left = p_bitor(ps)
+    let items = [left]
+    let count = 0
+    while True:
+        let op = p_cmp_op(ps)
+        if op == "":
+            break
+        if op == "in":
+            pass
+        let right = p_bitor(ps)
+        items = items + [Node("OP", op, []), right]
+        count = count + 1
+        if op == "in" and p_is_kw(ps, "not"):
+            pass
+    if count == 1:
+        return Node("BINOP", items[1].val, [items[0], items[2]])
+    if count > 1:
+        return Node("CMP_CHAIN", "", items)
+    return left
 
-    # if
-    if t == "IF":
-        return parse_if(ps)
+def p_bitor(ps):
+    let left = p_bitxor(ps)
+    while p_kind(ps) == "OP" and p_val(ps) == "|":
+        p_adv(ps)
+        left = Node("BINOP", "|", [left, p_bitxor(ps)])
+    return left
 
-    # while
-    if t == "WHILE":
-        return parse_while(ps)
+def p_bitxor(ps):
+    let left = p_bitand(ps)
+    while p_kind(ps) == "OP" and p_val(ps) == "^":
+        p_adv(ps)
+        left = Node("BINOP", "^", [left, p_bitand(ps)])
+    return left
 
-    # for
-    if t == "FOR":
-        return parse_for(ps)
+def p_bitand(ps):
+    let left = p_shift(ps)
+    while p_kind(ps) == "OP" and p_val(ps) == "&":
+        p_adv(ps)
+        left = Node("BINOP", "&", [left, p_shift(ps)])
+    return left
 
-    # loop
-    if t == "LOOP":
-        return parse_loop(ps)
+def p_shift(ps):
+    let left = p_add(ps)
+    while p_kind(ps) == "OP" and (p_val(ps) == "<<" or p_val(ps) == ">>"):
+        let op = p_adv(ps).val
+        left = Node("BINOP", op, [left, p_add(ps)])
+    return left
 
-    # return
-    if t == "RETURN":
-        advance(ps)
-        if peek_type(ps) == "NEWLINE" or peek_type(ps) == "EOF":
-            return ASTNode("RETURN", "", [])
-        let val = parse_expr(ps)
-        return ASTNode("RETURN", "", [val])
+def p_add(ps):
+    let left = p_mul(ps)
+    while p_kind(ps) == "OP" and (p_val(ps) == "+" or p_val(ps) == "-"):
+        let op = p_adv(ps).val
+        left = Node("BINOP", op, [left, p_mul(ps)])
+    return left
 
-    # break
-    if t == "BREAK":
-        advance(ps)
-        return ASTNode("BREAK", "", [])
+def p_mul(ps):
+    let left = p_pow(ps)
+    while p_kind(ps) == "OP" and (p_val(ps) == "*" or p_val(ps) == "/" or p_val(ps) == "%" or p_val(ps) == "//"):
+        let op = p_adv(ps).val
+        left = Node("BINOP", op, [left, p_pow(ps)])
+    return left
 
-    # continue
-    if t == "CONTINUE":
-        advance(ps)
-        return ASTNode("CONTINUE", "", [])
+def p_pow(ps):
+    let left = p_unary(ps)
+    if p_kind(ps) == "OP" and p_val(ps) == "**":
+        p_adv(ps)
+        return Node("BINOP", "**", [left, p_pow(ps)])
+    return left
 
-    # pass
-    if t == "PASS":
-        advance(ps)
-        return ASTNode("PASS", "", [])
+def p_unary(ps):
+    if p_kind(ps) == "OP" and p_val(ps) == "-":
+        p_adv(ps)
+        return Node("UNOP", "-", [p_unary(ps)])
+    if p_kind(ps) == "OP" and p_val(ps) == "+":
+        p_adv(ps)
+        return Node("UNOP", "+", [p_unary(ps)])
+    if p_kind(ps) == "OP" and p_val(ps) == "~":
+        p_adv(ps)
+        return Node("UNOP", "~", [p_unary(ps)])
+    if p_kind(ps) == "OP" and p_val(ps) == "@":
+        p_adv(ps)
+        return Node("DEREF", "", [p_unary(ps)])
+    return p_primary(ps)
 
-    # import
-    if t == "IMPORT":
-        return parse_import(ps)
+def p_call_args(ps):
+    # assumes "(" already consumed
+    let args = []
+    if p_match_val(ps, ")"):
+        return args
+    while True:
+        if p_match_val(ps, "*"):
+            args = args + [Node("STAR", "", [p_expr(ps)])]
+        elif p_match_val(ps, "**"):
+            args = args + [Node("DSTAR", "", [p_expr(ps)])]
+        elif p_kind(ps) == "IDENT" and p_next(ps).kind == "OP" and p_next(ps).val == "=":
+            let kname = p_adv(ps).val
+            p_adv(ps)
+            args = args + [Node("KWARG", kname, [p_expr(ps)])]
+        else:
+            args = args + [p_expr(ps)]
+        if p_match_val(ps, ","):
+            if p_match_val(ps, ")"):
+                break
+            continue
+        p_expect_val(ps, ")")
+        break
+    return args
 
-    # from ... import
-    if t == "FROM":
-        return parse_from_import(ps)
+def p_postfix(ps, base):
+    let out = base
+    while p_kind(ps) == "OP":
+        let val = p_val(ps)
+        if val == "(":
+            p_adv(ps)
+            let args = p_call_args(ps)
+            out = Node("CALL", "", [out] + args)
+        elif val == "[":
+            p_adv(ps)
+            if p_match_val(ps, ":"):
+                let stop = Node("NONE", "", [])
+                if not (p_kind(ps) == "OP" and (p_val(ps) == ":" or p_val(ps) == "]")):
+                    stop = p_expr(ps)
+                let step = Node("NONE", "", [])
+                if p_match_val(ps, ":"):
+                    if not (p_kind(ps) == "OP" and p_val(ps) == "]"):
+                        step = p_expr(ps)
+                p_expect_val(ps, "]")
+                out = Node("SLICE", "", [out, Node("NONE", "", []), stop, step])
+            else:
+                let first = p_expr(ps)
+                if p_match_val(ps, ":"):
+                    let stop = Node("NONE", "", [])
+                    if not (p_kind(ps) == "OP" and (p_val(ps) == ":" or p_val(ps) == "]")) :
+                        stop = p_expr(ps)
+                    let step = Node("NONE", "", [])
+                    if p_match_val(ps, ":"):
+                        if not (p_kind(ps) == "OP" and p_val(ps) == "]"):
+                            step = p_expr(ps)
+                    p_expect_val(ps, "]")
+                    out = Node("SLICE", "", [out, first, stop, step])
+                else:
+                    p_expect_val(ps, "]")
+                    out = Node("INDEX", "", [out, first])
+        elif val == ".":
+            p_adv(ps)
+            let name = p_expect_kind(ps, "IDENT").val
+            out = Node("ATTR", name, [out])
+        else:
+            break
+    return out
 
-    # try
-    if t == "TRY":
-        return parse_try(ps)
+def p_comp_clauses(ps):
+    let clauses = []
+    while p_is_kw(ps, "for") or p_is_kw(ps, "if"):
+        if p_match_kw(ps, "for"):
+            let targets = []
+            while True:
+                if p_kind(ps) == "OP" and p_val(ps) == "(":
+                    p_adv(ps)
+                    while not p_match_val(ps, ")"):
+                        if p_match_val(ps, ","):
+                            continue
+                        targets = targets + [Node("IDENT", p_expect_kind(ps, "IDENT").val, [])]
+                else:
+                    targets = targets + [Node("IDENT", p_expect_kind(ps, "IDENT").val, [])]
+                if p_match_val(ps, ","):
+                    continue
+                break
+            p_expect_kw(ps, "in")
+            let seq = p_or(ps)
+            clauses = clauses + [Node("FOR_CLAUSE", "", [Node("TARGET", "", targets), seq])]
+        else:
+            p_adv(ps)
+            let cond = p_or(ps)
+            clauses = clauses + [Node("IF_CLAUSE", "", [cond])]
+    return clauses
 
-    # raise
-    if t == "RAISE":
-        advance(ps)
-        if peek_type(ps) == "NEWLINE" or peek_type(ps) == "EOF":
-            return ASTNode("RAISE", "", [])
-        let val = parse_expr(ps)
-        return ASTNode("RAISE", "", [val])
-
-    # assert
-    if t == "ASSERT":
-        advance(ps)
-        let cond = parse_expr(ps)
-        return ASTNode("ASSERT", "", [cond])
-
-    # struct
-    if t == "STRUCT":
-        return parse_struct(ps)
-
-    # enum
-    if t == "ENUM":
-        return parse_enum(ps)
-
-    # let
-    if t == "LET":
-        return parse_let(ps)
-
-    # const
-    if t == "CONST":
-        return parse_const_stmt(ps)
-
-    # match
-    if t == "MATCH":
-        return parse_match(ps)
-
-    # expression statement
-    let expr = parse_expr(ps)
-    return expr
-
-# ── parse def ────────────────────────────────────────────────────────
-def parse_def(ps):
-    advance(ps)  # skip 'def'
-    let name_tok = expect(ps, "IDENTIFIER")
-    expect(ps, "LPAREN")
-
-    # parameters
+def p_lambda(ps):
+    p_adv(ps)  # lambda
     let params = []
-    let defaults = []
-    if peek_type(ps) != "RPAREN":
-        let pname = expect(ps, "IDENTIFIER")
-        let default = None
-        if peek_type(ps) == "COLON":
-            advance(ps)
-            let ptype = parse_expr(ps)
-            default = ptype
-        if peek_type(ps) == "ASSIGN":
-            advance(ps)
-            default = parse_expr(ps)
-        params = params + [pname.value]
-        defaults = defaults + [default]
-        while peek_type(ps) == "COMMA":
-            advance(ps)
-            pname = expect(ps, "IDENTIFIER")
-            default = None
-            if peek_type(ps) == "COLON":
-                advance(ps)
-                let ptype = parse_expr(ps)
-                default = ptype
-            if peek_type(ps) == "ASSIGN":
-                advance(ps)
-                default = parse_expr(ps)
-            params = params + [pname.value]
-            defaults = defaults + [default]
-    expect(ps, "RPAREN")
+    while not (p_kind(ps) == "OP" and p_val(ps) == ":"):
+        if p_kind(ps) == "OP" and p_val(ps) == ",":
+            p_adv(ps)
+            continue
+        let name = p_expect_kind(ps, "IDENT").val
+        if p_match_val(ps, ":"):
+            p_skip_type(ps, 2)
+        params = params + [Node("PARAM", name, [])]
+        if p_match_val(ps, ","):
+            continue
+        break
+    p_expect_val(ps, ":")
+    let body = p_expr(ps)
+    return Node("LAMBDA", "", [Node("PARAMS", "", params), body])
 
-    # return type annotation
-    let ret_type = None
-    if peek_type(ps) == "ARROW":
-        advance(ps)
-        ret_type = parse_expr(ps)
+def p_primary(ps):
+    let t = p_cur(ps)
+    if t.kind == "INT":
+        p_adv(ps)
+        return p_postfix(ps, Node("INT", t.val, []))
+    if t.kind == "STR":
+        p_adv(ps)
+        return p_postfix(ps, Node("STR", t.val, []))
+    if t.kind == "FSTR":
+        p_adv(ps)
+        return p_postfix(ps, Node("FSTR", t.val, []))
+    if t.kind == "IDENT":
+        if t.val == "True":
+            p_adv(ps)
+            return p_postfix(ps, Node("BOOL", "True", []))
+        if t.val == "False":
+            p_adv(ps)
+            return p_postfix(ps, Node("BOOL", "False", []))
+        if t.val == "None":
+            p_adv(ps)
+            return p_postfix(ps, Node("NONE", "", []))
+        if t.val == "lambda":
+            return p_postfix(ps, p_lambda(ps))
+        p_adv(ps)
+        return p_postfix(ps, Node("IDENT", t.val, []))
+    if t.kind == "OP" and t.val == "[":
+        p_adv(ps)
+        if p_match_val(ps, "]"):
+            return p_postfix(ps, Node("LIST", "", []))
+        let first = p_expr(ps)
+        if p_is_kw(ps, "for"):
+            let clauses = p_comp_clauses(ps)
+            p_expect_val(ps, "]")
+            return p_postfix(ps, Node("COMP", "list", [first] + clauses))
+        let items = []
+        if p_match_val(ps, "*"):
+            items = items + [Node("STAR", "", [first])]
+        else:
+            items = items + [first]
+        while p_match_val(ps, ","):
+            if p_kind(ps) == "OP" and p_val(ps) == "]":
+                break
+            if p_match_val(ps, "*"):
+                items = items + [Node("STAR", "", [p_expr(ps)])]
+            else:
+                items = items + [p_expr(ps)]
+        p_expect_val(ps, "]")
+        return p_postfix(ps, Node("LIST", "", items))
+    if t.kind == "OP" and t.val == "{":
+        p_adv(ps)
+        if p_match_val(ps, "}"):
+            return p_postfix(ps, Node("DICT", "", []))
+        let first = p_expr(ps)
+        if p_match_val(ps, ":"):
+            let val = p_expr(ps)
+            if p_is_kw(ps, "for"):
+                let clauses = p_comp_clauses(ps)
+                p_expect_val(ps, "}")
+                return p_postfix(ps, Node("COMP", "dict", [first, val] + clauses))
+            let pairs = [first, val]
+            while p_match_val(ps, ","):
+                if p_kind(ps) == "OP" and p_val(ps) == "}":
+                    break
+                let k = p_expr(ps)
+                p_expect_val(ps, ":")
+                let v = p_expr(ps)
+                pairs = pairs + [k, v]
+            p_expect_val(ps, "}")
+            return p_postfix(ps, Node("DICT", "", pairs))
+        if p_is_kw(ps, "for"):
+            let clauses = p_comp_clauses(ps)
+            p_expect_val(ps, "}")
+            return p_postfix(ps, Node("COMP", "set", [first] + clauses))
+        let items = [first]
+        while p_match_val(ps, ","):
+            if p_kind(ps) == "OP" and p_val(ps) == "}":
+                break
+            items = items + [p_expr(ps)]
+        p_expect_val(ps, "}")
+        return p_postfix(ps, Node("SET", "", items))
+    if p_match_val(ps, "("):
+        if p_match_val(ps, ")"):
+            return p_postfix(ps, Node("TUPLE", "", []))
+        let first = p_expr(ps)
+        if p_match_val(ps, ","):
+            let items = [first]
+            if not (p_kind(ps) == "OP" and p_val(ps) == ")"):
+                items = items + [p_expr(ps)]
+                while p_match_val(ps, ","):
+                    if p_kind(ps) == "OP" and p_val(ps) == ")":
+                        break
+                    items = items + [p_expr(ps)]
+            p_expect_val(ps, ")")
+            return p_postfix(ps, Node("TUPLE", "", items))
+        p_expect_val(ps, ")")
+        return p_postfix(ps, first)
+    raise RuntimeError("Parse error: unexpected token " + t.kind + " (" + str(t.val) + ") at line " + str(t.line))
 
-    expect(ps, "COLON")
-    skip_newlines(ps)
-    expect(ps, "INDENT")
-    let body = parse_block(ps)
-    expect(ps, "DEDENT")
+# ── statements ───────────────────────────────────────────────────────
+def p_skip_type(ps, mode):
+    # mode 1: stop at '='; mode 2: stop at ',', '=', ')'; mode 3: stop at ':'
+    let depth = 0
+    while p_kind(ps) != "EOF":
+        let t = p_cur(ps)
+        if depth == 0 and t.kind == "OP":
+            if mode == 1 and t.val == "=":
+                return
+            if mode == 3 and t.val == ":":
+                return
+            if mode == 2 and (t.val == "," or t.val == "=" or t.val == ")"):
+                return
+        if t.kind == "NEWLINE":
+            return
+        if t.kind == "OP" and (t.val == "[" or t.val == "("):
+            depth = depth + 1
+        elif t.kind == "OP" and (t.val == "]" or t.val == ")"):
+            depth = depth - 1
+        p_adv(ps)
 
-    let node = ASTNode("FUNCTION", name_tok.value, body)
-    node.value = name_tok.value
-    return node
+def p_block(ps):
+    p_expect_val(ps, ":")
+    if p_kind(ps) != "NEWLINE":
+        let single = [p_stmt(ps)]
+        p_skip_nl(ps)
+        return single
+    p_expect_kind(ps, "NEWLINE")
+    p_skip_nl(ps)
+    if p_kind(ps) != "INDENT":
+        return []
+    p_adv(ps)
+    let stmts = []
+    p_skip_nl(ps)
+    while p_kind(ps) != "DEDENT" and p_kind(ps) != "EOF":
+        stmts = stmts + [p_stmt(ps)]
+        p_skip_nl(ps)
+    p_match_kind(ps, "DEDENT")
+    return stmts
 
-# ── parse class ──────────────────────────────────────────────────────
-def parse_class(ps):
-    advance(ps)  # skip 'class'
-    let name_tok = expect(ps, "IDENTIFIER")
+def p_params(ps):
+    p_expect_val(ps, "(")
+    let params = []
+    if p_match_val(ps, ")"):
+        return Node("PARAMS", "", params)
+    while True:
+        if p_match_val(ps, "*"):
+            if p_match_val(ps, "*"):
+                let kname = p_expect_kind(ps, "IDENT").val
+                if p_match_val(ps, ":"):
+                    p_skip_type(ps, 2)
+                params = params + [Node("DSTAR_PARAM", kname, [])]
+            else:
+                let vname = p_expect_kind(ps, "IDENT").val
+                if p_match_val(ps, ":"):
+                    p_skip_type(ps, 2)
+                params = params + [Node("STAR_PARAM", vname, [])]
+        else:
+            let name = p_expect_kind(ps, "IDENT").val
+            if p_match_val(ps, ":"):
+                p_skip_type(ps, 2)
+            if p_match_val(ps, "="):
+                let default = p_expr(ps)
+                params = params + [Node("PARAM", name, [default])]
+            else:
+                params = params + [Node("PARAM", name, [])]
+        if p_match_val(ps, ","):
+            if p_match_val(ps, ")"):
+                break
+            continue
+        p_expect_val(ps, ")")
+        break
+    return Node("PARAMS", "", params)
 
-    # optional bases
+def p_def(ps):
+    p_adv(ps)  # def / fn
+    let name = p_expect_kind(ps, "IDENT").val
+    if p_match_val(ps, "["):
+        let d = 1
+        while d > 0 and p_kind(ps) != "EOF":
+            if p_kind(ps) == "OP" and p_val(ps) == "[":
+                d = d + 1
+            elif p_kind(ps) == "OP" and p_val(ps) == "]":
+                d = d - 1
+            p_adv(ps)
+    let params = Node("PARAMS", "", [])
+    if p_kind(ps) == "OP" and p_val(ps) == "(":
+        params = p_params(ps)
+    if p_match_val(ps, "->"):
+        p_skip_type(ps, 3)
+    else:
+        while p_kind(ps) == "OP" and p_val(ps) == ":":
+            # stray annotation marker before block
+            break
+        if p_match_val(ps, ":"):
+            ps.pos = ps.pos - 1
+    let body = p_block(ps)
+    return Node("FUNCTION", name, [params] + body)
+
+def p_class(ps):
+    p_adv(ps)
+    let name = p_expect_kind(ps, "IDENT").val
     let bases = []
-    if peek_type(ps) == "LPAREN":
-        advance(ps)
-        if peek_type(ps) != "RPAREN":
-            bases = bases + [parse_expr(ps)]
-            while peek_type(ps) == "COMMA":
-                advance(ps)
-                bases = bases + [parse_expr(ps)]
-        expect(ps, "RPAREN")
+    if p_match_val(ps, "["):
+        while not p_match_val(ps, "]"):
+            p_adv(ps)
+    if p_match_val(ps, "("):
+        if not p_match_val(ps, ")"):
+            bases = bases + [Node("IDENT", p_expect_kind(ps, "IDENT").val, [])]
+            while p_match_val(ps, ","):
+                bases = bases + [Node("IDENT", p_expect_kind(ps, "IDENT").val, [])]
+            p_expect_val(ps, ")")
+    let body = p_block(ps)
+    return Node("CLASS", name, [Node("BASES", "", bases)] + body)
 
-    expect(ps, "COLON")
-    skip_newlines(ps)
-    expect(ps, "INDENT")
-    let body = parse_block(ps)
-    expect(ps, "DEDENT")
+def p_struct(ps):
+    p_adv(ps)
+    let name = p_expect_kind(ps, "IDENT").val
+    let items = []
+    if p_match_val(ps, "{"):
+        while p_kind(ps) != "RBRACE" and p_kind(ps) != "EOF":
+            if p_match_val(ps, ","):
+                continue
+            let fname = p_expect_kind(ps, "IDENT").val
+            if p_match_val(ps, ":"):
+                p_skip_type(ps, 2)
+            let kids = []
+            if p_match_val(ps, "="):
+                kids = kids + [p_expr(ps)]
+            items = items + [Node("FIELD", fname, kids)]
+        p_match_val(ps, "}")
+        return Node("STRUCT", name, items)
+    p_expect_val(ps, ":")
+    p_expect_kind(ps, "NEWLINE")
+    p_skip_nl(ps)
+    if p_kind(ps) == "INDENT":
+        p_adv(ps)
+    while p_kind(ps) != "DEDENT" and p_kind(ps) != "EOF":
+        p_skip_nl(ps)
+        if p_kind(ps) == "DEDENT" or p_kind(ps) == "EOF":
+            break
+        if p_is_kw(ps, "def") or p_is_kw(ps, "fn"):
+            items = items + [p_def(ps)]
+            continue
+        if p_kind(ps) == "OP" and p_val(ps) == "@":
+            let decs = p_decorators(ps)
+            let fnode = p_def(ps)
+            p_skip_nl(ps)
+            items = items + [fnode]
+            continue
+        let fname = p_expect_kind(ps, "IDENT").val
+        if p_match_val(ps, ":"):
+            p_skip_type(ps, 1)
+        let kids = []
+        if p_match_val(ps, "="):
+            kids = kids + [p_expr(ps)]
+        items = items + [Node("FIELD", fname, kids)]
+        while p_kind(ps) != "NEWLINE" and p_kind(ps) != "DEDENT" and p_kind(ps) != "EOF":
+            p_adv(ps)
+    p_match_kind(ps, "DEDENT")
+    return Node("STRUCT", name, items)
 
-    let node = ASTNode("CLASS", name_tok.value, body)
-    return node
-
-# ── parse if ─────────────────────────────────────────────────────────
-def parse_if(ps):
-    advance(ps)  # skip 'if'
-    let cond = parse_expr(ps)
-    expect(ps, "COLON")
-    skip_newlines(ps)
-    expect(ps, "INDENT")
-    let then_body = parse_block(ps)
-    expect(ps, "DEDENT")
-    skip_newlines(ps)
-
-    let else_body = []
-    if peek_type(ps) == "ELIF":
-        else_body = [parse_if(ps)]
-    elif peek_type(ps) == "ELSE":
-        advance(ps)
-        expect(ps, "COLON")
-        skip_newlines(ps)
-        expect(ps, "INDENT")
-        else_body = parse_block(ps)
-        expect(ps, "DEDENT")
-
-    return ASTNode("IF", "", [cond] + then_body + [["else", else_body]])
-
-# ── parse while ──────────────────────────────────────────────────────
-def parse_while(ps):
-    advance(ps)
-    let cond = parse_expr(ps)
-    expect(ps, "COLON")
-    skip_newlines(ps)
-    expect(ps, "INDENT")
-    let body = parse_block(ps)
-    expect(ps, "DEDENT")
-    return ASTNode("WHILE", "", [cond] + body)
-
-# ── parse for ────────────────────────────────────────────────────────
-def parse_for(ps):
-    advance(ps)
-    let var = expect(ps, "IDENTIFIER")
-    expect(ps, "IN")
-    let iter_expr = parse_expr(ps)
-    expect(ps, "COLON")
-    skip_newlines(ps)
-    expect(ps, "INDENT")
-    let body = parse_block(ps)
-    expect(ps, "DEDENT")
-    return ASTNode("FOR", var.value, [iter_expr] + body)
-
-# ── parse loop ───────────────────────────────────────────────────────
-def parse_loop(ps):
-    advance(ps)
-    expect(ps, "COLON")
-    skip_newlines(ps)
-    expect(ps, "INDENT")
-    let body = parse_block(ps)
-    expect(ps, "DEDENT")
-    return ASTNode("LOOP", "", body)
-
-# ── parse import ─────────────────────────────────────────────────────
-def parse_import(ps):
-    advance(ps)  # skip 'import'
-    let names = []
-    let name = expect(ps, "IDENTIFIER")
-    names = names + [name.value]
-    while peek_type(ps) == "COMMA":
-        advance(ps)
-        name = expect(ps, "IDENTIFIER")
-        names = names + [name.value]
-    return ASTNode("IMPORT", ",".join(names), [])
-
-# ── parse from ... import ───────────────────────────────────────────
-def parse_from_import(ps):
-    advance(ps)  # skip 'from'
-    let mod = expect(ps, "IDENTIFIER")
-    expect(ps, "IMPORT")
-    let names = []
-    let name = expect(ps, "IDENTIFIER")
-    names = names + [name.value]
-    while peek_type(ps) == "COMMA":
-        advance(ps)
-        name = expect(ps, "IDENTIFIER")
-        names = names + [name.value]
-    return ASTNode("FROM_IMPORT", mod.value + " import " + ",".join(names), [])
-
-# ── parse try ────────────────────────────────────────────────────────
-def parse_try(ps):
-    advance(ps)
-    expect(ps, "COLON")
-    skip_newlines(ps)
-    expect(ps, "INDENT")
-    let try_body = parse_block(ps)
-    expect(ps, "DEDENT")
-    skip_newlines(ps)
-
-    let catch_clauses = []
-    let finally_body = []
-    while peek_type(ps) == "EXCEPT":
-        advance(ps)
-        let exc_type = None
-        if peek_type(ps) != "COLON":
-            exc_type = parse_expr(ps)
-        expect(ps, "COLON")
-        skip_newlines(ps)
-        expect(ps, "INDENT")
-        let body = parse_block(ps)
-        expect(ps, "DEDENT")
-        catch_clauses = catch_clauses + [[exc_type, body]]
-        skip_newlines(ps)
-
-    if peek_type(ps) == "FINALLY":
-        advance(ps)
-        expect(ps, "COLON")
-        skip_newlines(ps)
-        expect(ps, "INDENT")
-        finally_body = parse_block(ps)
-        expect(ps, "DEDENT")
-
-    return ASTNode("TRY", "", try_body + catch_clauses + finally_body)
-
-# ── parse struct ─────────────────────────────────────────────────────
-def parse_struct(ps):
-    advance(ps)
-    let name = expect(ps, "IDENTIFIER")
-    expect(ps, "COLON")
-    skip_newlines(ps)
-    expect(ps, "INDENT")
+def p_variant_fields(ps):
+    # assumes "(" consumed
     let fields = []
-    while peek_type(ps) != "DEDENT" and peek_type(ps) != "EOF":
-        let fname = expect(ps, "IDENTIFIER")
-        expect(ps, "COLON")
-        let ftype = parse_expr(ps)
-        fields = fields + [ASTNode("FIELD", fname.value, [ftype])]
-        skip_newlines(ps)
-    expect(ps, "DEDENT")
-    return ASTNode("STRUCT", name.value, fields)
+    if p_match_val(ps, ")"):
+        return fields
+    while True:
+        let fname = ""
+        let first = p_expect_kind(ps, "IDENT").val
+        if p_match_val(ps, ":"):
+            fname = first
+            p_skip_type(ps, 2)
+        else:
+            fname = ""
+        fields = fields + [Node("FIELD", fname, [])]
+        if p_match_val(ps, ","):
+            if p_match_val(ps, ")"):
+                break
+            continue
+        p_expect_val(ps, ")")
+        break
+    return fields
 
-# ── parse enum ───────────────────────────────────────────────────────
-def parse_enum(ps):
-    advance(ps)
-    let name = expect(ps, "IDENTIFIER")
-    expect(ps, "COLON")
-    skip_newlines(ps)
-    expect(ps, "INDENT")
+def p_enum(ps):
+    p_adv(ps)
+    let name = p_expect_kind(ps, "IDENT").val
     let variants = []
-    while peek_type(ps) != "DEDENT" and peek_type(ps) != "EOF":
-        let vname = expect(ps, "IDENTIFIER")
-        variants = variants + [ASTNode("VARIANT", vname.value, [])]
-        skip_newlines(ps)
-    expect(ps, "DEDENT")
-    return ASTNode("ENUM", name.value, variants)
+    if p_match_val(ps, "{"):
+        while p_kind(ps) != "RBRACE" and p_kind(ps) != "EOF":
+            if p_match_val(ps, ","):
+                continue
+            let vname = p_expect_kind(ps, "IDENT").val
+            let fields = []
+            if p_match_val(ps, "("):
+                fields = p_variant_fields(ps)
+            variants = variants + [Node("VARIANT", vname, fields)]
+        p_match_val(ps, "}")
+        return Node("ENUM", name, variants)
+    p_expect_val(ps, ":")
+    p_expect_kind(ps, "NEWLINE")
+    p_skip_nl(ps)
+    if p_kind(ps) == "INDENT":
+        p_adv(ps)
+    while p_kind(ps) != "DEDENT" and p_kind(ps) != "EOF":
+        p_skip_nl(ps)
+        if p_kind(ps) == "DEDENT" or p_kind(ps) == "EOF":
+            break
+        let vname = p_expect_kind(ps, "IDENT").val
+        let fields = []
+        if p_match_val(ps, "("):
+            fields = p_variant_fields(ps)
+        elif p_match_val(ps, "="):
+            while p_kind(ps) != "NEWLINE" and p_kind(ps) != "DEDENT" and p_kind(ps) != "EOF":
+                p_adv(ps)
+        variants = variants + [Node("VARIANT", vname, fields)]
+        while p_kind(ps) != "NEWLINE" and p_kind(ps) != "DEDENT" and p_kind(ps) != "EOF":
+            p_adv(ps)
+    p_match_kind(ps, "DEDENT")
+    return Node("ENUM", name, variants)
 
-# ── parse let ────────────────────────────────────────────────────────
-def parse_let(ps):
-    advance(ps)
-    let name = expect(ps, "IDENTIFIER")
-    expect(ps, "ASSIGN")
-    let val = parse_expr(ps)
-    return ASTNode("LET", name.value, [val])
+def p_trait(ps):
+    p_adv(ps)
+    let name = p_expect_kind(ps, "IDENT").val
+    let body = p_block(ps)
+    return Node("TRAIT", name, body)
 
-# ── parse const statement ───────────────────────────────────────────
-def parse_const_stmt(ps):
-    advance(ps)
-    let name = expect(ps, "IDENTIFIER")
-    expect(ps, "ASSIGN")
-    let val = parse_expr(ps)
-    return ASTNode("CONST", name.value, [val])
+def p_impl(ps):
+    p_adv(ps)
+    let trait_name = p_expect_kind(ps, "IDENT").val
+    p_expect_kw(ps, "for")
+    let cls = p_expect_kind(ps, "IDENT").val
+    let body = p_block(ps)
+    return Node("IMPL", trait_name + " for " + cls, body)
 
-# ── parse match ──────────────────────────────────────────────────────
-def parse_match(ps):
-    advance(ps)
-    let expr = parse_expr(ps)
-    expect(ps, "COLON")
-    skip_newlines(ps)
-    expect(ps, "INDENT")
+def p_if(ps):
+    p_adv(ps)
+    let cond = p_expr(ps)
+    let then_body = p_block(ps)
+    p_skip_nl(ps)
+    let else_body = []
+    if p_is_kw(ps, "elif"):
+        else_body = [p_if(ps)]
+    elif p_match_kw(ps, "else"):
+        else_body = p_block(ps)
+    return Node("IF", "", [cond] + then_body + [Node("ELSE", "", else_body)])
+
+def p_while(ps):
+    p_adv(ps)
+    let cond = p_expr(ps)
+    let body = p_block(ps)
+    return Node("WHILE", "", [cond] + body)
+
+def p_loop(ps):
+    p_adv(ps)
+    let body = p_block(ps)
+    return Node("LOOP", "", body)
+
+def p_for_target(ps):
+    let targets = []
+    while True:
+        if p_kind(ps) == "OP" and p_val(ps) == "(":
+            p_adv(ps)
+            while not p_match_val(ps, ")"):
+                if p_match_val(ps, ","):
+                    continue
+                targets = targets + [Node("IDENT", p_expect_kind(ps, "IDENT").val, [])]
+        else:
+            targets = targets + [Node("IDENT", p_expect_kind(ps, "IDENT").val, [])]
+        if p_match_val(ps, ","):
+            continue
+        break
+    return Node("TARGET", "", targets)
+
+def p_for(ps):
+    p_adv(ps)
+    let target = p_for_target(ps)
+    p_expect_kw(ps, "in")
+    let seq = p_expr(ps)
+    let body = p_block(ps)
+    let names = ""
+    let ti = 0
+    while ti < len(target.children):
+        if ti > 0:
+            names = names + ", "
+        names = names + target.children[ti].val
+        ti = ti + 1
+    return Node("FOR", names, [seq] + body)
+
+def p_try(ps):
+    p_adv(ps)
+    let body = p_block(ps)
+    let children = body
+    while True:
+        p_skip_nl(ps)
+        if p_is_kw(ps, "except"):
+            p_adv(ps)
+            let alias = ""
+            let type_expr = Node("NONE", "", [])
+            if not (p_kind(ps) == "OP" and p_val(ps) == ":"):
+                type_expr = p_expr(ps)
+                if p_match_kw(ps, "as"):
+                    alias = p_expect_kind(ps, "IDENT").val
+            let ebody = p_block(ps)
+            children = children + [Node("EXCEPT", alias, [type_expr] + ebody)]
+        elif p_is_kw(ps, "else"):
+            p_adv(ps)
+            let ebody = p_block(ps)
+            children = children + [Node("TRY_ELSE", "", ebody)]
+        elif p_is_kw(ps, "finally"):
+            p_adv(ps)
+            let fbody = p_block(ps)
+            children = children + [Node("FINALLY", "", fbody)]
+            break
+        else:
+            break
+    return Node("TRY", "", children)
+
+def p_with(ps):
+    p_adv(ps)
+    let items = []
+    while True:
+        let expr = p_expr(ps)
+        let kids = [expr]
+        if p_match_kw(ps, "as"):
+            kids = kids + [Node("IDENT", p_expect_kind(ps, "IDENT").val, [])]
+        items = items + [Node("WITH_ITEM", "", kids)]
+        if p_match_val(ps, ","):
+            continue
+        break
+    let body = p_block(ps)
+    return Node("WITH", "", [Node("WITH_ITEMS", "", items)] + body)
+
+def p_import(ps):
+    let words = []
+    while p_kind(ps) != "NEWLINE" and p_kind(ps) != "EOF" and p_kind(ps) != "DEDENT":
+        words = words + [str(p_adv(ps).val)]
+    let raw = ""
+    let i = 0
+    while i < len(words):
+        if i > 0:
+            if words[i] == "." or words[i] == ",":
+                raw = raw + words[i]
+                if words[i] == ",":
+                    raw = raw + " "
+                i = i + 1
+                continue
+            if i > 0 and words[i - 1] == ".":
+                raw = raw + words[i]
+                i = i + 1
+                continue
+            raw = raw + " " + words[i]
+        else:
+            raw = words[i]
+        i = i + 1
+    return Node("IMPORT", raw, [])
+
+def p_case_pattern(ps):
+    let t = p_cur(ps)
+    if t.kind == "OP" and t.val == "[":
+        p_adv(ps)
+        items = []
+        if not p_match_val(ps, "]"):
+            items = items + [p_case_pattern(ps)]
+            while p_match_val(ps, ","):
+                if p_kind(ps) == "OP" and p_val(ps) == "]":
+                    break
+                items = items + [p_case_pattern(ps)]
+            p_expect_val(ps, "]")
+        return Node("PAT_LIST", "", items)
+    if t.kind == "OP" and t.val == "(":
+        p_adv(ps)
+        items = []
+        if not p_match_val(ps, ")"):
+            items = items + [p_case_pattern(ps)]
+            while p_match_val(ps, ","):
+                if p_kind(ps) == "OP" and p_val(ps) == ")":
+                    break
+                items = items + [p_case_pattern(ps)]
+            p_expect_val(ps, ")")
+        return Node("PAT_TUPLE", "", items)
+    if t.kind == "INT":
+        p_adv(ps)
+        return Node("PAT_LIT", "", [Node("INT", t.val, [])])
+    if t.kind == "STR":
+        p_adv(ps)
+        return Node("PAT_LIT", "", [Node("STR", t.val, [])])
+    if t.kind == "OP" and t.val == "-":
+        p_adv(ps)
+        let num = p_adv(ps).val
+        return Node("PAT_LIT", "", [Node("UNOP", "-", [Node("INT", num, [])])])
+    if t.kind == "IDENT":
+        if t.val == "_":
+            p_adv(ps)
+            return Node("PAT_WILD", "", [])
+        if t.val == "True":
+            p_adv(ps)
+            return Node("PAT_LIT", "", [Node("BOOL", "True", [])])
+        if t.val == "False":
+            p_adv(ps)
+            return Node("PAT_LIT", "", [Node("BOOL", "False", [])])
+        if t.val == "None":
+            p_adv(ps)
+            return Node("PAT_LIT", "", [Node("NONE", "", [])])
+        p_adv(ps)
+        let name = t.val
+        while p_match_val(ps, "."):
+            name = name + "." + p_expect_kind(ps, "IDENT").val
+        if p_match_val(ps, "("):
+            args = []
+            if not p_match_val(ps, ")"):
+                args = args + [p_case_pattern(ps)]
+                while p_match_val(ps, ","):
+                    if p_kind(ps) == "OP" and p_val(ps) == ")":
+                        break
+                    args = args + [p_case_pattern(ps)]
+                p_expect_val(ps, ")")
+            return Node("PAT_ENUM", name, args)
+        return Node("PAT_BIND", name, [])
+    p_adv(ps)
+    return Node("PAT_LIT", "", [Node("IDENT", str(t.val), [])])
+
+def p_case(ps):
+    p_adv(ps)
+    let pattern = p_case_pattern(ps)
+    let guard = None
+    if p_match_kw(ps, "if"):
+        guard = p_expr(ps)
+    let body = p_block(ps)
+    let kids = [pattern]
+    if guard is not None:
+        kids = kids + [Node("GUARD", "", [guard])]
+    return Node("CASE", "", kids + body)
+
+def p_match(ps):
+    p_adv(ps)
+    let subject = p_expr(ps)
+    let body = p_block(ps)
     let cases = []
-    while peek_type(ps) != "DEDENT" and peek_type(ps) != "EOF":
-        expect(ps, "CASE")
-        let pattern = parse_expr(ps)
-        expect(ps, "COLON")
-        skip_newlines(ps)
-        expect(ps, "INDENT")
-        let body = parse_block(ps)
-        expect(ps, "DEDENT")
-        cases = cases + [ASTNode("CASE", "", [pattern] + body)]
-        skip_newlines(ps)
-    expect(ps, "DEDENT")
-    return ASTNode("MATCH", "", [expr] + cases)
+    let i = 0
+    while i < len(body):
+        if body[i].kind == "CASE":
+            cases = cases + [body[i]]
+        i = i + 1
+    return Node("MATCH", "", [subject] + cases)
 
-# ── parse block ──────────────────────────────────────────────────────
-def parse_block(ps):
-    let stmts = []
-    skip_newlines(ps)
-    while peek_type(ps) != "DEDENT" and peek_type(ps) != "EOF":
-        let stmt = parse_statement(ps)
-        stmts = stmts + [stmt]
-        skip_newlines(ps)
-    return stmts
+def p_defer(ps):
+    p_adv(ps)
+    if p_kind(ps) == "OP" and p_val(ps) == ":":
+        return Node("DEFER", "", p_block(ps))
+    return Node("DEFER", "", [p_stmt(ps)])
 
-# ── parse module (top-level) ────────────────────────────────────────
-def parse_module(ps):
-    let stmts = []
-    skip_newlines(ps)
-    while peek_type(ps) != "EOF":
-        let stmt = parse_statement(ps)
-        stmts = stmts + [stmt]
-        skip_newlines(ps)
-    return stmts
+def p_return(ps):
+    p_adv(ps)
+    if p_kind(ps) == "NEWLINE" or p_kind(ps) == "DEDENT" or p_kind(ps) == "EOF":
+        return Node("RETURN", "", [Node("NONE", "", [])])
+    return Node("RETURN", "", [p_expr_tuple(ps)])
 
-# ── entry point ──────────────────────────────────────────────────────
+def p_expr_tuple(ps):
+    let first = p_expr(ps)
+    if not p_match_val(ps, ","):
+        return first
+    let items = [first]
+    while True:
+        if p_kind(ps) == "NEWLINE" or p_kind(ps) == "DEDENT" or p_kind(ps) == "EOF":
+            break
+        items = items + [p_expr(ps)]
+        if not p_match_val(ps, ","):
+            break
+    return Node("TUPLE", "", items)
+
+def p_decl(ps, kw):
+    p_adv(ps)  # let / mut
+    let name = p_expect_kind(ps, "IDENT").val
+    if p_match_val(ps, ":"):
+        p_skip_type(ps, 1)
+    if p_match_val(ps, "="):
+        return Node("DECL_MUT", name, [p_expr_tuple(ps)])
+    return Node("DECL_MUT", name, [Node("NONE", "", [])])
+
+def p_annotation_target(ps):
+    # IDENT ':' Type '=' rhs — caller already saw pattern IDENT ':'
+    let name = p_expect_kind(ps, "IDENT").val
+    p_expect_val(ps, ":")
+    p_skip_type(ps, 1)
+    if p_match_val(ps, "="):
+        return Node("DECL", name, [p_expr_tuple(ps)])
+    return Node("DECL", name, [Node("NONE", "", [])])
+
+def p_decorators(ps):
+    let decs = []
+    while p_kind(ps) == "OP" and p_val(ps) == "@":
+        p_adv(ps)
+        let text = ""
+        while p_kind(ps) != "NEWLINE" and p_kind(ps) != "EOF":
+            text = text + str(p_adv(ps).val)
+        decs = decs + [Node("IDENT", text, [])]
+        p_skip_nl(ps)
+    return decs
+
+def p_is_decorator(ps):
+    if not (p_kind(ps) == "OP" and p_val(ps) == "@"):
+        return False
+    let j = 1
+    while True:
+        let tk = p_next_at(ps, j)
+        if tk.kind == "EOF":
+            return False
+        if tk.kind == "NEWLINE":
+            break
+        if tk.kind == "OP" and tk.val == "=":
+            return False
+        j = j + 1
+    while True:
+        let tk = p_next_at(ps, j)
+        if tk.kind == "NEWLINE":
+            j = j + 1
+            continue
+        if tk.kind == "IDENT" and (tk.val == "def" or tk.val == "fn"):
+            return True
+        if tk.kind == "OP" and tk.val == "@":
+            return True
+        return False
+
+def p_aug_op(ps):
+    if p_kind(ps) == "OP":
+        let v = p_val(ps)
+        if v == "+=" or v == "-=" or v == "*=" or v == "/=" or v == "%=" or v == "//=" or v == "**=" or v == "&=" or v == "|=" or v == "^=" or v == "<<=" or v == ">>=":
+            return v
+    return ""
+
+def p_stmt(ps):
+    let t = p_cur(ps)
+    if t.kind == "BASH":
+        p_adv(ps)
+        return Node("BASH", t.val, [])
+    if t.kind == "OP" and t.val == "@" and p_is_decorator(ps):
+        let decs = p_decorators(ps)
+        let node = p_stmt(ps)
+        if node.kind == "FUNCTION":
+            node.children = [Node("DECORATORS", "", decs)] + node.children[1:len(node.children)]
+        return node
+    if t.kind == "IDENT":
+        let v = t.val
+        if v == "import" or v == "from":
+            return p_import(ps)
+        if v == "def" or v == "fn":
+            return p_def(ps)
+        if v == "class":
+            return p_class(ps)
+        if v == "struct":
+            return p_struct(ps)
+        if v == "enum":
+            return p_enum(ps)
+        if v == "trait":
+            return p_trait(ps)
+        if v == "impl":
+            return p_impl(ps)
+        if v == "if":
+            return p_if(ps)
+        if v == "while":
+            return p_while(ps)
+        if v == "loop":
+            return p_loop(ps)
+        if v == "for":
+            return p_for(ps)
+        if v == "try":
+            return p_try(ps)
+        if v == "with":
+            return p_with(ps)
+        if v == "match":
+            return p_match(ps)
+        if v == "case":
+            return p_case(ps)
+        if v == "return":
+            return p_return(ps)
+        if v == "yield":
+            p_adv(ps)
+            if p_match_kw(ps, "from"):
+                let seq = p_expr(ps)
+                return Node("FOR", "", [Node("TARGET", "", [Node("IDENT", "__yield_from", [])]), seq, Node("YIELD", "", [Node("IDENT", "__yield_from", [])])])
+            if p_kind(ps) == "NEWLINE" or p_kind(ps) == "DEDENT" or p_kind(ps) == "EOF":
+                return Node("YIELD", "", [Node("NONE", "", [])])
+            return Node("YIELD", "", [p_expr(ps)])
+        if v == "raise":
+            p_adv(ps)
+            let exc = Node("NONE", "", [])
+            if p_kind(ps) != "NEWLINE" and p_kind(ps) != "DEDENT" and p_kind(ps) != "EOF":
+                exc = p_expr(ps)
+                if p_match_kw(ps, "from"):
+                    p_expr(ps)
+            return Node("RAISE", "", [exc])
+        if v == "assert":
+            p_adv(ps)
+            let cond = p_expr(ps)
+            if p_match_val(ps, ","):
+                p_expr(ps)
+            return Node("ASSERT", "", [cond])
+        if v == "del":
+            p_adv(ps)
+            return Node("DEL", "", [p_expr(ps)])
+        if v == "pass":
+            p_adv(ps)
+            return Node("PASS", "", [])
+        if v == "break":
+            p_adv(ps)
+            return Node("BREAK", "", [])
+        if v == "continue":
+            p_adv(ps)
+            return Node("CONTINUE", "", [])
+        if v == "defer":
+            return p_defer(ps)
+        if v == "const" or v == "static":
+            p_adv(ps)
+            let cname = p_expect_kind(ps, "IDENT").val
+            while p_kind(ps) == "IDENT" and p_val(ps) == "mut":
+                p_adv(ps)
+            if p_match_val(ps, ":"):
+                p_skip_type(ps, 1)
+            let cexpr = Node("NONE", "", [])
+            if p_match_val(ps, "="):
+                cexpr = p_expr(ps)
+            return Node("CONST", cname, [cexpr])
+        if v == "type":
+            p_adv(ps)
+            while p_kind(ps) != "NEWLINE" and p_kind(ps) != "EOF" and p_kind(ps) != "DEDENT":
+                p_adv(ps)
+            return Node("PASS", "", [])
+        if v == "macro":
+            p_adv(ps)
+            # skip macro definition line/block
+            while p_kind(ps) != "NEWLINE" and p_kind(ps) != "EOF" and p_kind(ps) != "DEDENT":
+                if p_kind(ps) == "OP" and p_val(ps) == "{":
+                    let d = 0
+                    while p_kind(ps) != "EOF":
+                        if p_kind(ps) == "OP" and p_val(ps) == "{":
+                            d = d + 1
+                        elif p_kind(ps) == "OP" and p_val(ps) == "}":
+                            d = d - 1
+                            if d == 0:
+                                p_adv(ps)
+                                break
+                        p_adv(ps)
+                    break
+                p_adv(ps)
+            p_skip_nl(ps)
+            return Node("PASS", "", [])
+        if v == "global" or v == "nonlocal":
+            p_adv(ps)
+            while p_kind(ps) != "NEWLINE" and p_kind(ps) != "EOF" and p_kind(ps) != "DEDENT":
+                p_adv(ps)
+            return Node("PASS", "", [])
+        if v == "let" or v == "mut":
+            return p_decl(ps, v)
+        if v == "pub" or v == "priv":
+            p_adv(ps)
+            return p_stmt(ps)
+        if p_next(ps).kind == "OP" and p_next(ps).val == ":":
+            return p_annotation_target(ps)
+
+    # expression / assignment
+    let first = p_expr(ps)
+    if p_match_val(ps, ":"):
+        p_skip_type(ps, 1)
+        if p_match_val(ps, "="):
+            return Node("SET", "", [first, p_expr_tuple(ps)])
+        return Node("EXPR", "", [first])
+    if p_match_val(ps, ","):
+        targets = [first]
+        while True:
+            targets = targets + [p_expr(ps)]
+            if not p_match_val(ps, ","):
+                break
+        let target = Node("TUPLE_TARGET", "", targets)
+        if p_match_val(ps, "="):
+            return Node("SET", "", [target, p_expr_tuple(ps)])
+        return Node("EXPR", "", [target])
+    if p_kind(ps) == "OP" and p_val(ps) == "=":
+        p_adv(ps)
+        return Node("SET", "", [first, p_expr_tuple(ps)])
+    let aug = p_aug_op(ps)
+    if aug != "":
+        p_adv(ps)
+        let rhs = p_expr(ps)
+        return Node("AUG", "", [first, Node("OP", aug, []), rhs])
+    if p_kind(ps) == "OP" and p_val(ps) == ":=":
+        p_adv(ps)
+        return Node("SET", "", [first, p_expr(ps)])
+    if p_is_kw(ps, "if"):
+        # expression statement with ternary: put back via reparsing? handled in p_expr already
+        pass
+    return Node("EXPR", "", [first])
+
+# ── entry points ─────────────────────────────────────────────────────
 def parse(tokens):
     let ps = parser_new(tokens)
-    return parse_module(ps)
+    let stmts = []
+    p_skip_nl(ps)
+    while p_kind(ps) != "EOF":
+        if p_kind(ps) == "INDENT" or p_kind(ps) == "DEDENT":
+            p_adv(ps)
+            continue
+        stmts = stmts + [p_stmt(ps)]
+        p_skip_nl(ps)
+    return stmts
+
+def parse_expr_text(text):
+    let toks = tokenize(text)
+    let ps = parser_new(toks)
+    p_skip_nl(ps)
+    let node = p_expr(ps)
+    return node

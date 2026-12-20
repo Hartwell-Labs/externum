@@ -24,7 +24,7 @@
 
 <div align="center">
 
-[![Typing SVG](https://readme-typing-svg.demolab.com/?font=JetBrains+Mono&weight=600&size=18&duration=3000&pause=1200&color=58A6FF&center=true&vCenter=true&width=600&height=45&lines=Programming%20language%20%E2%80%94%20compiles%20to%20Python%2C%20Bash%2C%20binary.%20452%20tests%2C%20browser%20REPL%2C%20DRM%2C%20ownership%2Btraits%20)](https://github.com/BartoszOsiej/externum)
+[![Typing SVG](https://readme-typing-svg.demolab.com/?font=JetBrains+Mono&weight=600&size=18&duration=3000&pause=1200&color=58A6FF&center=true&vCenter=true&width=600&height=45&lines=Programming%20language%20%E2%80%94%20compiles%20to%20Python%2C%20Bash%2C%20binary.%20531%20tests%2C%20browser%20REPL%2C%20DRM%2C%20ownership%2Btraits%20)](https://github.com/Hartwell-Labs/externum)
 
 </div># ⚡ Externum
 
@@ -33,18 +33,21 @@
 ![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.10+-3776AB?style=flat-square&logo=python)
 ![PyPI](https://img.shields.io/pypi/v/externum?style=flat-square&logo=pypi&logoColor=white)
-![Tests](https://img.shields.io/badge/Tests-452%20✓-brightgreen?style=flat-square)
+![Tests](https://img.shields.io/badge/Tests-531%20✓-brightgreen?style=flat-square)
 ![Docker](https://img.shields.io/badge/Docker-GHCR-2496ED?style=flat-square&logo=docker)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](https://github.com/BartoszOsiej/externum/blob/main/LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](https://github.com/Hartwell-Labs/externum/blob/main/LICENSE)
 
-**A self-hosted programming language blending Python readability, binary performance,
-and Bash system control. The compiler is written in Externum itself — bootstrap with a minimal Python runtime.**
+**A programming language blending Python readability, binary performance,
+and Bash system control. The reference compiler is a zero-dependency Python
+implementation; the standard library, TUI IDE and tools are written in Externum.
+A self-hosted compiler in `lib/compiler/` powers `bin/externum` for the core
+language; the Python bootstrap compiles it and covers the full language.**
 
 ```
 Externum = Python_readability ⊕ Binary_performance ⊕ Bash_control
 ```
 
-> 🇵🇱 [Wersja polska](README.pl.md) · [Documentation](https://bartoszosiej.github.io/Docs/projects/externum/) · [Language Spec](docs/WIKI.md) · [![Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/BartoszOsiej/externum)
+> 🇵🇱 [Wersja polska](README.pl.md) · [Documentation](https://bartoszosiej.github.io/Docs/projects/externum/) · [Language Spec](docs/WIKI.md) · [![Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/Hartwell-Labs/externum)
 
 <p align="center">
   <a href="https://hartwell-labs.pl/externum/"><b>▶ Try in your browser — no install</b></a>
@@ -122,10 +125,10 @@ Linux 7.2.4-arch1-2
 
 ```bash
 pip install externum        # PyPI
-externum --version          # Externum 4.4.1
+externum --version          # Externum 4.5.0
 
 # From source
-git clone https://github.com/BartoszOsiej/externum.git
+git clone https://github.com/Hartwell-Labs/externum.git
 cd externum
 pip install -e .
 ```
@@ -135,8 +138,10 @@ pip install -e .
 ## Usage
 
 ```bash
-# Run a program
+# Run a program (strict static checks are on by default; --no-check skips them)
 externum run examples/pokedex.ext
+externum run examples/pokedex.ext --backend vm
+externum run legacy.ext --no-check
 
 # TUI IDE (written in Externum itself)
 externum ide
@@ -169,8 +174,8 @@ externum examples/hello.ext --target bash   # real bash: loops, arithmetic, if/f
   captured via `$( )`. Unsupported statements emit **warnings** — the target never silently
   produces an empty script again
 - **VM bugfixes** — augmented assignment at module top level no longer silently discards the
-  write (infinite loops, [#21](https://github.com/BartoszOsiej/externum/issues/21)); parenthesized
-  right-hand sides no longer raise `undefined global` ([#22](https://github.com/BartoszOsiej/externum/issues/22));
+  write (infinite loops, [#21](https://github.com/Hartwell-Labs/externum/issues/21)); parenthesized
+  right-hand sides no longer raise `undefined global` ([#22](https://github.com/Hartwell-Labs/externum/issues/22));
   `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=` lex correctly; `PIPE_CALL` dispatches user functions
 
 ---
@@ -301,7 +306,7 @@ externum/
 lib/                  # Standard library (.ext)
 tools/                # Tooling in Externum
 examples/             # hello, calc, pokedex, hardcore.ext
-tests/                # 452 unit tests
+tests/                # 531 unit tests
 docs/WIKI.md          # Language specification
 ```
 
@@ -310,7 +315,7 @@ docs/WIKI.md          # Language specification
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v   # 452 tests
+python3 -m unittest discover -s tests -v   # 531 tests
 ```
 
 ---
@@ -340,7 +345,6 @@ median of 30 runs (`examples/hello.ext`, typed bindings + inline Bash):
 |---|---|
 | `externum compile` (.ext → Python target) | **78 ms** |
 | `externum run` (lex + parse + compile + exec) | **95 ms** |
-| `bin/externum run` (6 KB bootstrap, self-hosted path) | **63 ms** |
 | Running the compiled `.py` directly | **36 ms** |
 
 ### CPU-bound loop (2M iterations of `(i*3+7) % 1000`) — [methodology](benchmarks/README.md)
@@ -361,8 +365,9 @@ and repro in [benchmarks/README.md](benchmarks/README.md).
 | Compiled `hello.py` | 161 B |
 | `bin/externum` bootstrap (the only Python needed) | 6.4 KB |
 
-The full toolchain — lexer, parser, bytecode compiler, VM and runtime —
-bootstraps from a 6.4 KB Python stub; everything else is written in Externum.
+The reference toolchain — lexer, parser, bytecode compiler, VM and runtime —
+is pure Python with zero dependencies. Stdlib modules, the TUI IDE and tools
+are written in Externum.
 
 ---
 

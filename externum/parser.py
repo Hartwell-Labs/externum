@@ -21,6 +21,7 @@ class ASTNode:
     value: any = None
     children: list["ASTNode"] = field(default_factory=list)
     line: int = 0  # 1-based source line (stamped by _parse_statement)
+    decorators: list[str] = field(default_factory=list)
 
 
 # Operator precedence — higher binds tighter (mirrors Python).
@@ -89,8 +90,9 @@ _PARAM_ANNOTATION = re.compile(
     r"(?:\s*\|\s*[A-Za-z_][A-Za-z0-9_]*\s*(?:\[\s*[^\]]*\s*\])?)*"
 )
 
-# Highest binary precedence (used for unary prefix operands).
-_UNARY_BIND = 10
+# Unary prefix binds tighter than `* / // %` but looser than `**`:
+# `-7 // 2` is `(-7) // 2` and `-2 ** 2` is `-(2 ** 2)` (Python).
+_UNARY_BIND = 11
 
 
 class Parser:
@@ -126,9 +128,42 @@ class Parser:
             node.line = start_tok.pos[0] if start_tok.pos else 0
         return node
 
+    def _parse_decorators(self) -> list[str]:
+        """Parse one or more `@decorator` lines; leaves pos at the def line."""
+        decorators = []
+        while self.pos < len(self.tokens) and self.tokens[self.pos].type == "@":
+            self.pos += 1
+            parts = []
+            while self.pos < len(self.tokens) and self.tokens[self.pos].type != "NEWLINE":
+                parts.append(str(self.tokens[self.pos].value))
+                self.pos += 1
+            decorators.append("".join(parts).strip() or "identity")
+            while self.pos < len(self.tokens) and self.tokens[self.pos].type == "NEWLINE":
+                self.pos += 1
+        return decorators
+
+    def _looks_like_decorator(self) -> bool:
+        """`@name` alone on a line before def/fn/class — not `@p = 42`."""
+        if self.pos >= len(self.tokens) or self.tokens[self.pos].type != "@":
+            return False
+        j = self.pos + 1
+        while j < len(self.tokens) and self.tokens[j].type != "NEWLINE":
+            if self.tokens[j].type == "ASSIGN":
+                return False
+            j += 1
+        while j < len(self.tokens) and self.tokens[j].type in ("NEWLINE", "INDENT", "DEDENT"):
+            j += 1
+        return j < len(self.tokens) and self.tokens[j].type in ("@", "DEF", "FN", "CLASS")
+
     def _parse_statement_inner(self) -> ASTNode:
         tok = self.tokens[self.pos]
         t = tok.type
+        if t == "@" and self._looks_like_decorator():
+            decorators = self._parse_decorators()
+            node = self._parse_statement_inner()
+            if node is not None:
+                node.decorators = decorators + list(getattr(node, "decorators", []) or [])
+            return node
         if t == "STRUCT":
             return self._parse_struct_def()
         if t == "ENUM":
@@ -185,7 +220,7 @@ class Parser:
             self.pos += 1
             node = ASTNode("RETURN")
             if self.pos < len(self.tokens) and self.tokens[self.pos].type != "NEWLINE":
-                node.children.append(self._parse_expression())
+                node.children.append(self._parse_rhs())
             return node
         if t == "YIELD":
             self.pos += 1
@@ -203,13 +238,16 @@ class Parser:
                 )
             node = ASTNode("YIELD")
             if self.pos < len(self.tokens) and self.tokens[self.pos].type != "NEWLINE":
-                node.children.append(self._parse_expression())
+                node.children.append(self._parse_rhs())
             return node
         if t == "RAISE":
             self.pos += 1
             node = ASTNode("RAISE")
             if self.pos < len(self.tokens) and self.tokens[self.pos].type != "NEWLINE":
                 node.children.append(self._parse_expression())
+                if self.pos < len(self.tokens) and self.tokens[self.pos].type == "FROM":
+                    self.pos += 1
+                    node.children.append(self._parse_expression())
             return node
         if t == "ASSERT":
             self.pos += 1
@@ -237,6 +275,33 @@ class Parser:
         return self._parse_assignment_or_expr()
 
     def _parse_assignment_or_expr(self) -> ASTNode:
+        # `let name[: Type] = expr` — inferred, reassignable binding (used by
+        # the self-hosted compiler and the TUI IDE).
+        if (
+            self.pos < len(self.tokens)
+            and self.tokens[self.pos].type == "LET"
+            and self.pos + 1 < len(self.tokens)
+            and self.tokens[self.pos + 1].type in ("IDENTIFIER", "BUILTIN")
+        ):
+            self.pos += 1  # LET
+            name = self.tokens[self.pos].value
+            self.pos += 1
+            ann = None
+            if self.pos < len(self.tokens) and self.tokens[self.pos].type == "COLON":
+                self.pos += 1
+                ann = self._parse_type_annotation()
+            # `let` is a declaration: untyped bindings are `Any` (inferred or
+            # dynamic), so the strict checker accepts them as declared.
+            self.annotations.setdefault(name, ann or "Any")
+            self.mutable.add(name)
+            if self.pos < len(self.tokens) and self.tokens[self.pos].type == "ASSIGN":
+                self.pos += 1
+                val = self._parse_expression()
+                kids = [ASTNode("IDENTIFIER", value=name), val]
+                if ann:
+                    kids.append(ASTNode("TYPE", value=ann))
+                return ASTNode("ASSIGN", children=kids)
+            return ASTNode("DECLARE", value=name, children=[ASTNode("TYPE", value=ann or "Any")])
 
         if (
             self.pos < len(self.tokens)
@@ -278,6 +343,31 @@ class Parser:
                 return ASTNode("DECLARE", value=name, children=[ASTNode("TYPE", value="Any")])
         expr = self._parse_expression()
         if self.pos < len(self.tokens):
+            # Typed tuple unpack: `a: Int, b: Int = 1, 2`
+            if expr.type == "IDENTIFIER" and self.tokens[self.pos].type == "COLON":
+                save = self.pos
+                self.pos += 1
+                self._parse_type_annotation()
+                if self.pos < len(self.tokens) and self.tokens[self.pos].type == "COMMA":
+                    targets = [expr.value]
+                    while self.pos < len(self.tokens) and self.tokens[self.pos].type == "COMMA":
+                        self.pos += 1
+                        self._skip_newlines()
+                        if self.pos < len(self.tokens) and self.tokens[self.pos].type == "TIMES":
+                            self.pos += 1
+                            targets.append("*" + self._node_to_str(self._parse_expression()))
+                            continue
+                        t = self._parse_expression()
+                        if self.pos < len(self.tokens) and self.tokens[self.pos].type == "COLON":
+                            self.pos += 1
+                            self._parse_type_annotation()
+                        targets.append(self._node_to_str(t))
+                    if self.pos < len(self.tokens) and self.tokens[self.pos].type == "ASSIGN":
+                        self.pos += 1
+                        val = self._parse_rhs()
+                        return ASTNode("ASSIGN", value=", ".join(targets), children=[val])
+                    return ASTNode("EXPRESSION", value="(" + ", ".join(targets) + ")")
+                self.pos = save
             if expr.type == "IDENTIFIER" and self.tokens[self.pos].type == "COLON":
                 self.pos += 1
                 ann = self._parse_type_annotation()
@@ -285,7 +375,7 @@ class Parser:
                     self.annotations[expr.value] = ann
                 if self.pos < len(self.tokens) and self.tokens[self.pos].type == "ASSIGN":
                     self.pos += 1
-                    val = self._parse_expression()
+                    val = self._parse_rhs()
                     kids = [expr, val]
                     if ann:
                         kids.append(ASTNode("TYPE", value=ann))
@@ -302,7 +392,7 @@ class Parser:
                     self.annotations[target_name] = ann
                 if self.pos < len(self.tokens) and self.tokens[self.pos].type == "ASSIGN":
                     self.pos += 1
-                    val = self._parse_expression()
+                    val = self._parse_rhs()
                     kids = [expr, val]
                     if ann:
                         kids.append(ASTNode("TYPE", value=ann))
@@ -310,36 +400,77 @@ class Parser:
                 # declared without an initializer — same as assigning None
                 return ASTNode("ASSIGN", children=[expr, ASTNode("EXPRESSION", value="None")])
             nxt = self.tokens[self.pos]
-            # tuple unpacking target:  a, b = 1, 2
+            # tuple unpacking target:  a, b = 1, 2  /  a, *b = xs
             if nxt.type == "COMMA" and expr.type in ("IDENTIFIER", "INDEX", "DOT"):
-                targets = [expr]
+                targets = [self._node_to_str(expr)]
                 while self.pos < len(self.tokens) and self.tokens[self.pos].type == "COMMA":
                     self.pos += 1
-                    targets.append(self._parse_expression())
+                    self._skip_newlines()
+                    if self.pos < len(self.tokens) and self.tokens[self.pos].type == "TIMES":
+                        self.pos += 1
+                        targets.append("*" + self._node_to_str(self._parse_expression()))
+                        continue
+                    t = self._parse_expression()
+                    if self.pos < len(self.tokens) and self.tokens[self.pos].type == "COLON":
+                        self.pos += 1
+                        self._parse_type_annotation()
+                    targets.append(self._node_to_str(t))
                 if self.pos < len(self.tokens) and self.tokens[self.pos].type == "ASSIGN":
                     self.pos += 1
-                    val = self._parse_expression()
-                    if self.pos < len(self.tokens) and self.tokens[self.pos].type == "COMMA":
-                        parts = [self._node_to_str(val)]
-                        while self.pos < len(self.tokens) and self.tokens[self.pos].type == "COMMA":
-                            self.pos += 1
-                            parts.append(self._node_to_str(self._parse_expression()))
-                        val = ASTNode("EXPRESSION", value=", ".join(parts))
-                    tgt = ", ".join(self._node_to_str(t) for t in targets)
+                    val = self._parse_rhs()
+                    tgt = ", ".join(targets)
                     return ASTNode("ASSIGN", value=tgt, children=[val])
-                return ASTNode(
-                    "EXPRESSION", value=f"({chr(44)}{chr(32)}".join(self._node_to_str(t) for t in targets) + ")"
-                )
+                return ASTNode("EXPRESSION", value="(" + ", ".join(targets) + ")")
             if nxt.type == "ASSIGN" and expr.type in ("IDENTIFIER", "INDEX", "DOT", "DEREF"):
                 self.pos += 1
-                val = self._parse_expression()
-                return ASTNode("ASSIGN", children=[expr, val])
+                return self._parse_assignment_value(expr)
             if nxt.type in ("+=", "-=", "*=", "/=", "%=", "//=", "**=", "&=", "|=", "^=", "<<=", ">>="):
                 op = nxt.value
                 self.pos += 1
                 val = self._parse_expression()
                 return ASTNode("AUG_ASSIGN", children=[expr, val, ASTNode("OP", value=op)])
         return expr
+
+    def _parse_rhs(self) -> ASTNode:
+        """Parse an assignment/return RHS, including tuple form `1, 2`."""
+        return self._extend_tuple(self._parse_expression())
+
+    def _extend_tuple(self, first: ASTNode) -> ASTNode:
+        if self.pos >= len(self.tokens) or self.tokens[self.pos].type != "COMMA":
+            return first
+        items = [self._node_to_str(first)]
+        while self.pos < len(self.tokens) and self.tokens[self.pos].type == "COMMA":
+            self.pos += 1
+            self._skip_newlines()
+            if self.pos >= len(self.tokens) or self.tokens[self.pos].type in (
+                "NEWLINE",
+                "RPAREN",
+                "RBRACKET",
+                "RBRACE",
+                "COLON",
+            ):
+                break
+            items.append(self._node_to_str(self._parse_expression()))
+            self._skip_newlines()
+        return ASTNode("TUPLE", value="(" + ", ".join(items) + ")")
+
+    def _parse_assignment_value(self, target: ASTNode) -> ASTNode:
+        """Parse the right side of `target = ...`, including `a = b = 5`."""
+        first = self._parse_expression()
+        targets = [target]
+        current = first
+        while (
+            self.pos < len(self.tokens)
+            and self.tokens[self.pos].type == "ASSIGN"
+            and current.type in ("IDENTIFIER", "DOT", "INDEX")
+        ):
+            targets.append(current)
+            self.pos += 1
+            current = self._parse_expression()
+        val = self._extend_tuple(current)
+        if len(targets) == 1:
+            return ASTNode("ASSIGN", children=[target, val])
+        return ASTNode("MULTI", children=[ASTNode("ASSIGN", children=[t, val]) for t in targets])
 
     # --------------------------------------------------------- compound stmts
     def _parse_function_def(self) -> ASTNode:
@@ -543,16 +674,23 @@ class Parser:
     def _parse_type_annotation(self) -> str:
         """Parse a type expression: `Int`, `List[Int]`, `Dict[Str, Int]`."""
         parts = []
+        depth = 0
         while self.pos < len(self.tokens):
             tok = self.tokens[self.pos]
             t = tok.type
             if t == "LBRACKET":
+                depth += 1
                 parts.append("[")
                 self.pos += 1
             elif t == "RBRACKET":
+                if depth == 0:
+                    break
+                depth -= 1
                 parts.append("]")
                 self.pos += 1
             elif t == "COMMA":
+                if depth == 0:
+                    break
                 parts.append(",")
                 self.pos += 1
             elif t == "DOT":
@@ -585,6 +723,7 @@ class Parser:
                 last = branch
             elif tok.type == "ELSE":
                 self.pos += 1
+                self._skip_to_colon()
                 b = self._parse_block()
                 last.children.append(ASTNode("ELSE", children=b))
                 break
@@ -724,38 +863,103 @@ class Parser:
                 self.pos += 1
         elif self.pos < len(self.tokens) and self.tokens[self.pos].type == "COLON":
             self.pos += 1
-            body = self._parse_block()
-            for child in body:
-                if child.type == "DECLARE" or child.type == "ASSIGN":
-                    fname = (
-                        child.value
-                        if child.value
-                        else (
-                            child.children[0].value
-                            if child.children and child.children[0].type == "IDENTIFIER"
-                            else "?"
-                        )
-                    )
+            if self.pos < len(self.tokens) and self.tokens[self.pos].type == "NEWLINE":
+                self.pos += 1
+            if self.pos < len(self.tokens) and self.tokens[self.pos].type == "INDENT":
+                self.pos += 1
+            # Read fields directly from the token stream. The body cannot go
+            # through the general statement parser: untyped fields that happen
+            # to be keyword tokens (`type`, `enum`, …) would be misparsed.
+            while self.pos < len(self.tokens) and self.tokens[self.pos].type not in ("DEDENT", "EOF"):
+                tok = self.tokens[self.pos]
+                if tok.type in ("NEWLINE", "INDENT"):
+                    self.pos += 1
+                    continue
+                if tok.type == "@":
+                    decorators = self._parse_decorators()
+                    if self.pos < len(self.tokens) and self.tokens[self.pos].type in ("DEF", "FN"):
+                        method = self._parse_function_def()
+                        method.decorators = decorators + method.decorators
+                        fields.append(method)
+                    continue
+                if tok.type in ("DEF", "FN"):
+                    # struct methods: `def get(self): return self.x`
+                    fields.append(self._parse_function_def())
+                    continue
+                if tok.type in ("IDENTIFIER", "BUILTIN", "TYPE", "MOD", "STRUCT", "ENUM", "LET", "MUT"):
+                    fname = tok.value
+                    self.pos += 1
                     ftype = "Any"
                     default = None
-                    for sub in child.children:
-                        if sub.type == "TYPE":
-                            ftype = sub.value
-                        elif child.type == "ASSIGN":
-                            default = sub
-                    fields.append(
-                        ASTNode(
-                            "FIELD",
-                            value=fname,
-                            children=[ASTNode("TYPE", value=ftype)] + ([default] if default else []),
-                        )
-                    )
-                elif child.type == "FIELD":
-                    fields.append(child)
+                    if self.pos < len(self.tokens) and self.tokens[self.pos].type == "COLON":
+                        self.pos += 1
+                        ftype = self._parse_type_annotation() or "Any"
+                    if self.pos < len(self.tokens) and self.tokens[self.pos].type == "ASSIGN":
+                        self.pos += 1
+                        default = self._parse_expression()
+                    children = [ASTNode("TYPE", value=ftype)]
+                    if default is not None:
+                        children.append(default)
+                    fields.append(ASTNode("FIELD", value=fname, children=children))
+                else:
+                    self.pos += 1
+            if self.pos < len(self.tokens) and self.tokens[self.pos].type == "DEDENT":
+                self.pos += 1
         return ASTNode("STRUCT", value=name, children=fields)
 
+    def _parse_variant_fields(self) -> list:
+        """Parse `(Int)`, `(r: Int)` or `(w: Int, h: Int)` after a variant name."""
+        self.pos += 1  # LPAREN
+        parts = []
+        cur = []
+        depth = 1
+        bracket = 0
+        while self.pos < len(self.tokens):
+            tok = self.tokens[self.pos]
+            if tok.type == "LPAREN":
+                depth += 1
+                cur.append("(")
+            elif tok.type == "RPAREN":
+                depth -= 1
+                if depth == 0:
+                    self.pos += 1
+                    break
+                cur.append(")")
+            elif tok.type == "LBRACKET":
+                bracket += 1
+                cur.append("[")
+            elif tok.type == "RBRACKET":
+                bracket = max(0, bracket - 1)
+                cur.append("]")
+            elif tok.type == "COMMA" and depth == 1 and bracket == 0:
+                parts.append("".join(cur).strip())
+                cur = []
+            elif tok.type == "NEWLINE":
+                pass
+            elif tok.type == "COLON":
+                cur.append(":")
+            else:
+                cur.append(str(tok.value))
+            self.pos += 1
+        if "".join(cur).strip():
+            parts.append("".join(cur).strip())
+        fields = []
+        for part in parts:
+            part = part.strip()
+            if not part:
+                continue
+            if ":" in part:
+                fname, _, ftype = part.partition(":")
+                fields.append(ASTNode("VARIANT_FIELD", value=fname.strip(), children=[ASTNode("TYPE", value=(ftype.strip() or "Any"))]))
+            else:
+                fields.append(ASTNode("VARIANT_FIELD", value="", children=[ASTNode("TYPE", value=part)]))
+        return fields
+
     def _parse_enum_def(self) -> ASTNode:
-        """enum NAME: Variant or enum NAME { Variant(T), ... }"""
+        """enum NAME: Variant or enum NAME { Variant(T), ... }
+
+        Variant payloads may name their fields: `Rect(w: Int, h: Int)`.
+        """
         self.pos += 1  # ENUM
         name = self.tokens[self.pos].value
         self.pos += 1
@@ -765,19 +969,13 @@ class Parser:
             self.pos += 1
             while self.pos < len(self.tokens) and self.tokens[self.pos].type != "RBRACE":
                 tok = self.tokens[self.pos]
-                if tok.type in ("IDENTIFIER", "BUILTIN"):
+                if tok.type in ("IDENTIFIER", "BUILTIN", "TYPE", "NONE", "TRUE", "FALSE"):
                     vname = tok.value
                     self.pos += 1
-                    data_type = None
+                    fields = []
                     if self.pos < len(self.tokens) and self.tokens[self.pos].type == "LPAREN":
-                        self.pos += 1
-                        data_type = self._parse_type_annotation() or "Any"
-                        if self.pos < len(self.tokens) and self.tokens[self.pos].type == "RPAREN":
-                            self.pos += 1
-                    variant = ASTNode("VARIANT", value=vname)
-                    if data_type:
-                        variant.children.append(ASTNode("TYPE", value=data_type))
-                    variants.append(variant)
+                        fields = self._parse_variant_fields()
+                    variants.append(ASTNode("VARIANT", value=vname, children=fields))
                 elif tok.type == "COMMA" or tok.type == "NEWLINE":
                     self.pos += 1
                 else:
@@ -787,22 +985,32 @@ class Parser:
         elif self.pos < len(self.tokens) and self.tokens[self.pos].type == "COLON":
             # indent-style: enum Name: Variant \n Variant2(T)
             self.pos += 1
-            body = self._parse_block()
-            for child in body:
-                if child.type == "IDENTIFIER" or child.type in ("DECLARE", "ASSIGN"):
-                    vname = child.value
-                    variant = ASTNode("VARIANT", value=vname)
-                    variants.append(variant)
-                elif child.type == "CALL":
-                    vname = child.value
-                    variant = ASTNode("VARIANT", value=vname, children=child.children)
-                    variants.append(variant)
-                elif child.type == "EXPRESSION":
-                    vname = (
-                        child.value.split("(")[0].strip() if child.value and "(" in child.value else str(child.value)
-                    )
-                    variant = ASTNode("VARIANT", value=vname)
-                    variants.append(variant)
+            if self.pos < len(self.tokens) and self.tokens[self.pos].type == "NEWLINE":
+                self.pos += 1
+            if self.pos < len(self.tokens) and self.tokens[self.pos].type == "INDENT":
+                self.pos += 1
+            while self.pos < len(self.tokens) and self.tokens[self.pos].type not in ("DEDENT", "EOF"):
+                tok = self.tokens[self.pos]
+                if tok.type in ("NEWLINE", "INDENT", "COMMA"):
+                    self.pos += 1
+                    continue
+                if tok.type in ("IDENTIFIER", "BUILTIN", "TYPE", "NONE", "TRUE", "FALSE"):
+                    vname = tok.value
+                    self.pos += 1
+                    fields = []
+                    if self.pos < len(self.tokens) and self.tokens[self.pos].type == "LPAREN":
+                        fields = self._parse_variant_fields()
+                    elif self.pos < len(self.tokens) and self.tokens[self.pos].type == "ASSIGN":
+                        # `A = 1` — explicit variant value; keep the name.
+                        while self.pos < len(self.tokens) and self.tokens[self.pos].type != "NEWLINE":
+                            self.pos += 1
+                    variants.append(ASTNode("VARIANT", value=vname, children=fields))
+                    while self.pos < len(self.tokens) and self.tokens[self.pos].type not in ("NEWLINE", "DEDENT", "EOF"):
+                        self.pos += 1
+                else:
+                    self.pos += 1
+            if self.pos < len(self.tokens) and self.tokens[self.pos].type == "DEDENT":
+                self.pos += 1
         return ASTNode("ENUM", value=name, children=variants)
 
     def _parse_mod_def(self) -> ASTNode:
@@ -1225,20 +1433,45 @@ class Parser:
         self.pos += 1  # LPAREN
         if self.pos < len(self.tokens) and self.tokens[self.pos].type == "RPAREN":
             self.pos += 1
-            return ASTNode("TUPLE", value="()")
-        first = self._parse_expression()
-        self._skip_newlines()
-        if self.pos < len(self.tokens) and self.tokens[self.pos].type == "COMMA":
-            items = [self._node_to_str(first)]
+            return self._parse_postfix(ASTNode("TUPLE", value="()"))
+        if self.pos < len(self.tokens) and self.tokens[self.pos].type == "TIMES":
+            self.pos += 1
+            items = ["*" + self._node_to_str(self._parse_expression())]
+            self._skip_newlines()
             while self.pos < len(self.tokens) and self.tokens[self.pos].type == "COMMA":
                 self.pos += 1
                 self._skip_newlines()
                 if self.pos < len(self.tokens) and self.tokens[self.pos].type == "RPAREN":
                     break
-                items.append(self._node_to_str(self._parse_expression()))
+                if self.pos < len(self.tokens) and self.tokens[self.pos].type == "TIMES":
+                    self.pos += 1
+                    items.append("*" + self._node_to_str(self._parse_expression()))
+                else:
+                    items.append(self._node_to_str(self._parse_expression()))
                 self._skip_newlines()
             self._expect("RPAREN")
-            return ASTNode("TUPLE", value=f"({', '.join(items)})")
+            return self._parse_postfix(ASTNode("TUPLE", value=f"({', '.join(items)})"))
+        first = self._parse_expression()
+        self._skip_newlines()
+        if self.pos < len(self.tokens) and self.tokens[self.pos].type == "COMMA":
+            items = [self._node_to_str(first)]
+            trailing = False
+            while self.pos < len(self.tokens) and self.tokens[self.pos].type == "COMMA":
+                self.pos += 1
+                self._skip_newlines()
+                if self.pos < len(self.tokens) and self.tokens[self.pos].type == "RPAREN":
+                    trailing = True
+                    break
+                if self.pos < len(self.tokens) and self.tokens[self.pos].type == "TIMES":
+                    self.pos += 1
+                    items.append("*" + self._node_to_str(self._parse_expression()))
+                else:
+                    items.append(self._node_to_str(self._parse_expression()))
+                self._skip_newlines()
+            self._expect("RPAREN")
+            if len(items) == 1 and trailing:
+                return self._parse_postfix(ASTNode("TUPLE", value=f"({items[0]},)"))
+            return self._parse_postfix(ASTNode("TUPLE", value=f"({', '.join(items)})"))
         self._expect("RPAREN")
         # allow postfix chaining on parenthesised expressions: (a + b).foo()
         return self._parse_postfix(ASTNode("EXPRESSION", value=f"({self._node_to_str(first)})"))
@@ -1249,6 +1482,23 @@ class Parser:
         if self.pos < len(self.tokens) and self.tokens[self.pos].type == "RBRACKET":
             self.pos += 1
             return self._parse_postfix(ASTNode("LIST", value="[]"))
+        if self.pos < len(self.tokens) and self.tokens[self.pos].type == "TIMES":
+            self.pos += 1
+            items = ["*" + self._node_to_str(self._parse_expression())]
+            self._skip_newlines()
+            while self.pos < len(self.tokens) and self.tokens[self.pos].type == "COMMA":
+                self.pos += 1
+                self._skip_newlines()
+                if self.pos < len(self.tokens) and self.tokens[self.pos].type == "RBRACKET":
+                    break
+                if self.pos < len(self.tokens) and self.tokens[self.pos].type == "TIMES":
+                    self.pos += 1
+                    items.append("*" + self._node_to_str(self._parse_expression()))
+                else:
+                    items.append(self._node_to_str(self._parse_expression()))
+                self._skip_newlines()
+            self._expect("RBRACKET")
+            return self._parse_postfix(ASTNode("LIST", value=f"[{', '.join(items)}]"))
         first = self._parse_expression()
         self._skip_newlines()
         if self.pos < len(self.tokens) and self.tokens[self.pos].type in ("FOR", "IF"):
@@ -1275,7 +1525,33 @@ class Parser:
         self._skip_newlines()
         if self.pos < len(self.tokens) and self.tokens[self.pos].type == "RBRACE":
             self.pos += 1
-            return ASTNode("DICT", value="{}")
+            return self._parse_postfix(ASTNode("DICT", value="{}"))
+        # `{**d, 'k': v}` / `{*xs}` — unpacking entries.
+        if self.pos < len(self.tokens) and self.tokens[self.pos].type in ("POWER", "TIMES"):
+            is_dict = self.tokens[self.pos].type == "POWER"
+            entries = []
+            while self.pos < len(self.tokens) and self.tokens[self.pos].type != "RBRACE":
+                tok = self.tokens[self.pos]
+                if tok.type == "COMMA" or tok.type == "NEWLINE":
+                    self.pos += 1
+                    continue
+                if tok.type == "POWER":
+                    self.pos += 1
+                    entries.append("**" + self._node_to_str(self._parse_expression()))
+                elif tok.type == "TIMES":
+                    self.pos += 1
+                    entries.append("*" + self._node_to_str(self._parse_expression()))
+                else:
+                    k = self._parse_expression()
+                    if self.pos < len(self.tokens) and self.tokens[self.pos].type == "COLON":
+                        self.pos += 1
+                        v = self._parse_expression()
+                        entries.append(f"{self._node_to_str(k)}: {self._node_to_str(v)}")
+                    else:
+                        entries.append(self._node_to_str(k))
+            self._expect("RBRACE")
+            kind = "DICT" if is_dict else "SET"
+            return self._parse_postfix(ASTNode(kind, value="{" + ", ".join(entries) + "}"))
         first = self._parse_expression()
         if self.pos < len(self.tokens) and self.tokens[self.pos].type == "COLON":
             self.pos += 1
@@ -1286,25 +1562,29 @@ class Parser:
                 comp = self._parse_comprehension_clauses(pair)
                 self._skip_newlines()
                 self._expect("RBRACE")
-                return ASTNode("DICT", value=f"{{{comp}}}")
+                return self._parse_postfix(ASTNode("DICT", value=f"{{{comp}}}"))
             pairs = [f"{self._node_to_str(first)}: {self._node_to_str(first_val)}"]
             while self.pos < len(self.tokens) and self.tokens[self.pos].type == "COMMA":
                 self.pos += 1
                 self._skip_newlines()
                 if self.pos < len(self.tokens) and self.tokens[self.pos].type == "RBRACE":
                     break
+                if self.pos < len(self.tokens) and self.tokens[self.pos].type == "POWER":
+                    self.pos += 1
+                    pairs.append("**" + self._node_to_str(self._parse_expression()))
+                    continue
                 k = self._parse_expression()
                 self._expect_token("COLON")
                 v = self._parse_expression()
                 pairs.append(f"{self._node_to_str(k)}: {self._node_to_str(v)}")
             self._expect("RBRACE")
-            return ASTNode("DICT", value=f"{{{', '.join(pairs)}}}")
+            return self._parse_postfix(ASTNode("DICT", value=f"{{{', '.join(pairs)}}}"))
         if self.pos < len(self.tokens) and self.tokens[self.pos].type in ("FOR", "IF"):
             # set comprehension: {expr for x in xs if cond}
             comp = self._parse_comprehension_clauses(first)
             self._skip_newlines()
             self._expect("RBRACE")
-            return ASTNode("SET", value=f"{{{comp}}}")
+            return self._parse_postfix(ASTNode("SET", value=f"{{{comp}}}"))
         items = [self._node_to_str(first)]
         self._skip_newlines()
         while self.pos < len(self.tokens) and self.tokens[self.pos].type == "COMMA":
@@ -1312,10 +1592,14 @@ class Parser:
             self._skip_newlines()
             if self.pos < len(self.tokens) and self.tokens[self.pos].type == "RBRACE":
                 break
-            items.append(self._node_to_str(self._parse_expression()))
+            if self.pos < len(self.tokens) and self.tokens[self.pos].type == "TIMES":
+                self.pos += 1
+                items.append("*" + self._node_to_str(self._parse_expression()))
+            else:
+                items.append(self._node_to_str(self._parse_expression()))
             self._skip_newlines()
         self._expect("RBRACE")
-        return ASTNode("SET", value=f"{{{', '.join(items)}}}")
+        return self._parse_postfix(ASTNode("SET", value=f"{{{', '.join(items)}}}"))
 
     def _parse_comprehension_clauses(self, body: ASTNode) -> str:
         parts = [self._node_to_str(body)]

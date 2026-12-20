@@ -16,7 +16,7 @@ Opcodes:
   JUMP=0x40, JUMP_IF=0x41, JUMP_IF_NOT=0x42, JUMP_IF_POP=0x43,
   CALL=0x50, CALL_KW=0x51, CALL_STAR=0x52, CALL_DSTAR=0x53,
   MAKE_FN=0x54, MAKE_CLASS=0x55,
-  GET_ATTR=0x60, SET_ATTR=0x61, GET_INDEX=0x62, SET_INDEX=0x63,
+  GET_ATTR=0x60, SET_ATTR=0x61, GET_INDEX=0x62, SET_INDEX=0x63, SET_SLICE=0x67,
   MAKE_LIST=0x70, MAKE_DICT=0x71, MAKE_TUPLE=0x72, MAKE_SET=0=0x73,
   UNPACK=0x74, SLICE=0x75,
   FOR_ITER=0x80, FOR_NEXT=0x81, LOOP_CONTINUE=0x82, LOOP_BREAK=0x83,
@@ -112,6 +112,7 @@ SET_INDEX = 0x63
 DEL_INDEX = 0x64
 DEL_ATTR = 0x65
 DEL_NAME = 0x66
+SET_SLICE = 0x67
 
 MAKE_LIST = 0x70
 MAKE_DICT = 0x71
@@ -189,6 +190,8 @@ class BytecodeFunction:
     is_async: bool = False
     is_generator: bool = False
     upvalues: list[str] = field(default_factory=list)
+    nonlocal_names: list[str] = field(default_factory=list)
+    decorators: list[str] = field(default_factory=list)
     line_table: dict[int, int] = field(default_factory=dict)  # bytecode_offset -> line
 
 
@@ -219,6 +222,8 @@ class BytecodeCompiler:
         self._current_fn: BytecodeFunction | None = None
         # names declared `global ...` in the function being compiled
         self._declared_globals: set[str] = set()
+        # names declared `nonlocal ...` in the function being compiled
+        self._declared_nonlocals: set[str] = set()
         self._scope_stack: list[dict[str, int]] = [{}]  # name -> stack depth
         self._const_pool: list[Any] = self.module.constants
         self._loop_stack: list[list[int]] = []  # stack of (break_patches)
@@ -369,12 +374,54 @@ class BytecodeCompiler:
                 if child and hasattr(child, "type"):
                     self._compile_stmt(child)
 
+    def _stmt_MULTI(self, node: ASTNode):
+        """Chained assignment `a = b = 5` — one assignment per target."""
+        for child in node.children:
+            self._compile_stmt(child)
+
     def _stmt_ASSIGN(self, node: ASTNode):
         if node.value:  # tuple unpacking: "a, b = expr"
             names = [n.strip() for n in node.value.split(",") if n.strip()]
             rhs = node.children[0] if node.children else ASTNode("IDENTIFIER", value="None")
             text = str(rhs.value or "")
             items = self._parse_list_items(text) if ("," in text and rhs.type in ("EXPRESSION", "TUPLE")) else None
+            if any(n.startswith("*") for n in names):
+                # Star unpacking: `a, *b, c = xs`
+                if items and len(items) > 1:
+                    for item in items:
+                        self._compile_simple_expr(item.strip())
+                    self._emit(MAKE_TUPLE, len(items))
+                else:
+                    self._compile_expr(rhs)
+                tmp = "__star_tmp__"
+                self._store_var(tmp)
+                star_idx = next(i for i, n in enumerate(names) if n.startswith("*"))
+                after = len(names) - star_idx - 1
+                for i, name in enumerate(names):
+                    if i == star_idx:
+                        self._compile_name(tmp)
+                        self._emit(LOAD_CONST, self._add_const(star_idx))
+                        self._compile_name(tmp)
+                        self._emit2(INTRINSIC, 1, 1)
+                        if after:
+                            self._emit(LOAD_CONST, self._add_const(after))
+                            self._emit(SUB)
+                        self._emit(SLICE, 3)
+                        self._store_var(name[1:].strip())
+                    elif i < star_idx:
+                        self._compile_name(tmp)
+                        self._emit(LOAD_CONST, self._add_const(i))
+                        self._emit(GET_INDEX)
+                        self._store_var(name)
+                    else:
+                        self._compile_name(tmp)
+                        self._compile_name(tmp)
+                        self._emit2(INTRINSIC, 1, 1)
+                        self._emit(LOAD_CONST, self._add_const(after - (i - star_idx - 1)))
+                        self._emit(SUB)
+                        self._emit(GET_INDEX)
+                        self._store_var(name)
+                return
             if items and len(items) > 1:
                 # `a, b = 1, 2` — the RHS arrives as the verbatim text "1, 2".
                 for item in items:
@@ -382,14 +429,10 @@ class BytecodeCompiler:
                 self._emit(MAKE_TUPLE, len(items))
             else:
                 self._compile_expr(rhs)
+            names = [n.strip() for n in self._parse_list_items(node.value) if n.strip()]
             self._emit(UNPACK, len(names))
             for name in reversed(names):
-                idx = self._add_const(name)
-                if self._is_global_write(name):
-                    self._emit(STORE_GLOBAL, idx)
-                else:
-                    self._emit(STORE_VAR, idx)
-                self._declare_var(name)
+                self._store_unpack_target(name)
             return
         if not node.children:
             return
@@ -400,10 +443,28 @@ class BytecodeCompiler:
             # SET_INDEX sees (obj, idx, val). The old order evaluated the value
             # first, so `d["k"] = 1; d["k"] += 1` wrote into the wrong slot.
             inner = str(target.value)
-            bracket = inner.find("[")
+            bracket = self._matching_open_bracket(inner, len(inner) - 1) if inner.endswith("]") else -1
             if bracket > 0:
                 self._compile_simple_expr(inner[:bracket].strip())
-                self._compile_simple_expr(inner[bracket + 1 : -1].strip())
+                idx_expr = inner[bracket + 1 : -1].strip()
+                if ":" in idx_expr and not idx_expr.startswith(('"', "'")):
+                    segs = idx_expr.split(":")
+                    if 2 <= len(segs) <= 3:
+                        for seg in segs:
+                            seg = seg.strip()
+                            if seg:
+                                self._compile_simple_expr(seg)
+                            else:
+                                self._emit(LOAD_CONST, self._add_const(None))
+                        if len(segs) == 2:
+                            self._emit(LOAD_CONST, self._add_const(None))
+                        if value is not None:
+                            self._compile_expr(value)
+                        else:
+                            self._emit(LOAD_CONST, self._add_const(None))
+                        self._emit(SET_SLICE)
+                        return
+                self._compile_simple_expr(idx_expr)
                 if value is not None:
                     self._compile_expr(value)
                 else:
@@ -439,6 +500,23 @@ class BytecodeCompiler:
             if target.children:
                 self._compile_expr(target.children[0])
             self._emit(STORE_DEREF)
+
+    def _store_unpack_target(self, name: str):
+        """Store the value on top of the stack into a (possibly nested) target."""
+        name = name.strip()
+        if (name.startswith("(") and name.endswith(")")) or (name.startswith("[") and name.endswith("]")):
+            inner = name[1:-1]
+            sub = [n.strip() for n in self._parse_list_items(inner) if n.strip()]
+            self._emit(UNPACK, len(sub))
+            for s in reversed(sub):
+                self._store_unpack_target(s)
+            return
+        idx = self._add_const(name)
+        if self._is_global_write(name):
+            self._emit(STORE_GLOBAL, idx)
+        else:
+            self._emit(STORE_VAR, idx)
+        self._declare_var(name)
 
     def _stmt_AUG_ASSIGN(self, node: ASTNode):
         target = node.children[0] if node.children else None
@@ -545,6 +623,8 @@ class BytecodeCompiler:
         old_scope = self._scope_stack
         old_declared_globals = self._declared_globals
         self._declared_globals = set()
+        old_declared_nonlocals = self._declared_nonlocals
+        self._declared_nonlocals = set()
         self._scope_stack = [{}]
         for a in arg_names:
             self._declare_var(a)
@@ -561,6 +641,8 @@ class BytecodeCompiler:
         for child in body_nodes:
             self._compile_stmt(child)
         fn.is_generator = self._saw_yield
+        fn.nonlocal_names = sorted(self._declared_nonlocals)
+        fn.decorators = list(getattr(node, "decorators", []) or [])
         self._saw_yield = old_saw_yield
         self._emit(RETURN)
         self._line = old_line
@@ -568,6 +650,7 @@ class BytecodeCompiler:
         self._current_fn = old_fn
         self._scope_stack = old_scope
         self._declared_globals = old_declared_globals
+        self._declared_nonlocals = old_declared_nonlocals
 
         # Emit MAKE_FN at the call site
         fn_idx = len(self.module.functions)
@@ -599,7 +682,7 @@ class BytecodeCompiler:
         for child in body:
             if child.type == "FUNCTION":
                 methods.append(child)
-            elif child.type in ("ASSIGN", "CONST") and child.value:
+            elif child.type in ("ASSIGN", "CONST"):
                 attributes.append(child)
 
         # Base classes are pushed first so MAKE_CLASS can link the MRO.
@@ -622,9 +705,13 @@ class BytecodeCompiler:
 
         # Class-level attributes (evaluated once, at class creation)
         for attr in attributes:
-            target = attr.children[0] if attr.children else None
-            value = attr.children[1] if len(attr.children) > 1 else None
-            aname = str(target.value) if target is not None else None
+            if attr.type == "CONST":
+                aname = str(attr.value)
+                value = attr.children[0] if attr.children else None
+            else:
+                target = attr.children[0] if attr.children else None
+                value = attr.children[1] if len(attr.children) > 1 else None
+                aname = str(target.value) if target is not None else None
             if not aname:
                 continue
             self._compile_name(name)
@@ -644,31 +731,33 @@ class BytecodeCompiler:
     def _stmt_IF(self, node: ASTNode):
         if not node.children:
             return
-        self._compile_expr(node.children[0])
         end_patches = []
+        self._compile_if_chain(node, end_patches)
+        for p in end_patches:
+            self._patch_jump(p)
+
+    def _compile_if_chain(self, node: ASTNode, end_patches: list):
+        """Compile `if`/`elif`/`else`. The parser nests each branch inside the
+        previous one (`IF ... ELIF ... ELIF ... ELSE`), so walk the chain
+        recursively — the old sibling loop never compiled past the first elif."""
+        self._compile_expr(node.children[0])
         jf = self._emit_jump(JUMP_IF_NOT)
-        # if body
         for child in node.children[1:]:
             if child.type in ("ELIF", "ELSE"):
                 break
             self._compile_stmt(child)
-        end_patches.append(self._emit_jump(JUMP))
-        self._patch_jump(jf)
-        for child in node.children[1:]:
-            if child.type == "ELIF":
-                self._compile_expr(child.children[0])
-                jf2 = self._emit_jump(JUMP_IF_NOT)
-                for sub in child.children[1:]:
-                    if sub.type in ("ELIF", "ELSE"):
-                        break
-                    self._compile_stmt(sub)
-                end_patches.append(self._emit_jump(JUMP))
-                self._patch_jump(jf2)
-            elif child.type == "ELSE":
-                for sub in child.children:
-                    self._compile_stmt(sub)
-        for p in end_patches:
-            self._patch_jump(p)
+        tail = next((c for c in node.children[1:] if c.type in ("ELIF", "ELSE")), None)
+        if tail is not None and tail.type == "ELIF":
+            end_patches.append(self._emit_jump(JUMP))
+            self._patch_jump(jf)
+            self._compile_if_chain(tail, end_patches)
+        elif tail is not None and tail.type == "ELSE":
+            end_patches.append(self._emit_jump(JUMP))
+            self._patch_jump(jf)
+            for sub in tail.children:
+                self._compile_stmt(sub)
+        else:
+            self._patch_jump(jf)
 
     def _stmt_FOR(self, node: ASTNode):
         var = node.value or "_"
@@ -884,6 +973,15 @@ class BytecodeCompiler:
             if child.type == "FUNCTION":
                 methods.append(child.value)
         self.module.traits[name] = {"methods": methods}
+        # Compile the trait as a class so default method bodies exist and can
+        # be inherited by `impl` blocks.
+        self._emit2(MAKE_CLASS, self._add_const(name), 0)
+        self._store_var(name)
+        for child in node.children:
+            if child.type == "FUNCTION":
+                self._compile_name(name)
+                self._compile_function_def(child, store=False)
+                self._emit(SET_ATTR, self._add_const(child.value))
 
     def _stmt_BASH_BLOCK(self, node: ASTNode):
         code = str(node.value or "").strip()
@@ -897,13 +995,23 @@ class BytecodeCompiler:
         """impl TRAIT for CLASS: define each method and attach it to CLASS."""
         trait, _, cls = str(node.value).partition(" for ")
         trait, cls = trait.strip(), cls.strip()
+        impl_methods = set()
         for child in node.children:
             if child.type != "FUNCTION":
                 continue
+            impl_methods.add(child.value)
             self._compile_name(cls)
             self._compile_function_def(child, store=False)
             self._emit(SET_ATTR, self._add_const(child.value))
+        # Inherit trait default methods the impl does not override.
         if trait and cls:
+            for mname in self.module.traits.get(trait, {}).get("methods", []):
+                if mname in impl_methods:
+                    continue
+                self._compile_name(cls)
+                self._compile_name(trait)
+                self._emit(GET_ATTR, self._add_const(mname))
+                self._emit(SET_ATTR, self._add_const(mname))
             self.module.traits.setdefault(trait, {"methods": []})
             self.module.traits[trait].setdefault("impls", []).append(cls)
 
@@ -1034,22 +1142,46 @@ class BytecodeCompiler:
     def _stmt_STRUCT(self, node: ASTNode):
         name = node.value
         fields = []
+        defaults = []
+        methods = []
         for child in node.children:
-            if hasattr(child, "value"):
-                fields.append(child.value.split(":")[0].strip() if ":" in str(child.value) else str(child.value))
+            if child.type == "FIELD":
+                fields.append(str(child.value))
+                default = child.children[1] if len(child.children) > 1 else None
+                defaults.append(self._eval_const(str(default.value)) if default is not None else None)
+            elif child.type == "FUNCTION":
+                methods.append(child)
         self.module.structs[name] = {"fields": fields}
         # Pass the real field names so instances expose `P.x`, not `P.field0`.
-        self._emit2(MAKE_STRUCT, self._add_const((name, tuple(fields))), len(fields))
+        self._emit2(MAKE_STRUCT, self._add_const((name, tuple(fields), tuple(defaults))), len(fields))
         self._store_var(name)
+        # Struct methods are attached to the factory; instances resolve them
+        # through the struct method registry.
+        for method in methods:
+            self._compile_name(name)
+            self._compile_function_def(method, store=False)
+            self._emit(SET_ATTR, self._add_const(method.value))
 
     def _stmt_ENUM(self, node: ASTNode):
         name = node.value
         variants = {}
+        variant_fields = {}
         for child in node.children:
             vname = child.value if hasattr(child, "value") else "Unknown"
             variants[vname] = []
-        self.module.enums[name] = {"variants": variants}
-        self._emit2(MAKE_ENUM, self._add_const((name, tuple(variants))), len(variants))
+            fields = []
+            for fc in child.children or []:
+                if fc.type == "VARIANT_FIELD":
+                    fields.append(str(fc.value or ""))
+                elif fc.type == "TYPE":
+                    fields.append("")
+            variant_fields[vname] = tuple(fields)
+        self.module.enums[name] = {"variants": variants, "fields": variant_fields}
+        self._emit2(
+            MAKE_ENUM,
+            self._add_const((name, tuple(variants), variant_fields)),
+            len(variants),
+        )
         self._store_var(name)
 
     def _stmt_CONST(self, node: ASTNode):
@@ -1096,8 +1228,27 @@ class BytecodeCompiler:
             self._compile_expr(node.children[0])
         self._emit(YIELD_VAL)
 
+    def _compile_exit_call(self, obj_var: str, exc_var: str | None):
+        """Emit `obj.__exit__(...)`; with exc_var set pass (type, value, None)."""
+        self._compile_name(obj_var)
+        self._emit(GET_ATTR, self._add_const("__exit__"))
+        if exc_var is not None:
+            self._compile_name(exc_var)
+            self._emit2(INTRINSIC, 6, 1)  # type(exc)
+            self._compile_name(exc_var)
+            self._emit(LOAD_CONST, self._add_const(None))
+        else:
+            for _ in range(3):
+                self._emit(LOAD_CONST, self._add_const(None))
+        self._emit1(CALL, 3)
+
     def _stmt_WITH(self, node: ASTNode):
-        """with expr as var, ...: body — bind each context and close it after."""
+        """with expr as var, ...: body — call __enter__ / __exit__.
+
+        Exit runs on normal completion and on exceptions from the body or
+        inner managers.  Each `__exit__` receives (type, value, None) when an
+        exception is active and its truthy return suppresses the exception.
+        """
         raw = str(node.value or "")
         items = []
         for part in self._parse_list_items(raw) if raw else []:
@@ -1109,20 +1260,45 @@ class BytecodeCompiler:
                 items.append((expr.strip(), var.strip()))
             else:
                 items.append((part, None))
-        bound = []
-        for i, (expr, var) in enumerate(items):
+        if not items:
+            for child in node.children:
+                self._compile_stmt(child)
+            return
+
+        def compile_manager(i: int):
+            expr, var = items[i]
+            obj_var = f"__withobj{i}__"
+            self._compile_simple_expr(expr)
+            self._store_var(obj_var)
+            self._compile_name(obj_var)
+            self._emit(GET_ATTR, self._add_const("__enter__"))
+            self._emit1(CALL, 0)
             if var is None:
                 var = f"__with{i}__"
-            self._compile_simple_expr(expr)
             self._store_var(var)
-            bound.append(var)
-        for child in node.children:
-            self._compile_stmt(child)
-        for var in reversed(bound):
-            self._compile_name(var)
-            self._emit(GET_ATTR, self._add_const("close"))
-            self._emit1(CALL, 0)
+            try_start = self._emit_jump(TRY_BEGIN)
+            if i + 1 < len(items):
+                compile_manager(i + 1)
+            else:
+                for child in node.children:
+                    self._compile_stmt(child)
+            self._emit(TRY_END)
+            # normal exit
+            self._compile_exit_call(obj_var, None)
             self._emit(POP)
+            end_patch = self._emit_jump(JUMP)
+            # exception path: stack carries the raised exception
+            self._patch_jump(try_start)
+            exc_var = f"__withexc{i}__"
+            self._store_var(exc_var)
+            self._compile_exit_call(obj_var, exc_var)
+            suppressed = self._emit_jump(JUMP_IF)
+            self._compile_name(exc_var)
+            self._emit(RAISE_OP)
+            self._patch_jump(suppressed)
+            self._patch_jump(end_patch)
+
+        compile_manager(0)
 
     def _stmt_GLOBAL(self, node: ASTNode):
         # `global a, b` — those writes go to the module, everything else is a local
@@ -1131,7 +1307,7 @@ class BytecodeCompiler:
 
     def _stmt_NONLOCAL(self, node: ASTNode):
         for name in str(node.value or "").replace(",", " ").split():
-            self._declared_globals.add(name)
+            self._declared_nonlocals.add(name)
 
     # ── expressions ────────────────────────────────────────────────
     def _compile_expr(self, node: ASTNode):
@@ -1394,6 +1570,15 @@ class BytecodeCompiler:
             self._emit(IS_OP)
             self._emit(NOT)
             return
+        if op in ("and", "or"):
+            # Short-circuit: keep the left value when it decides the result.
+            self._compile_expr(node.children[0])
+            self._emit(DUP)
+            jump = self._emit_jump(JUMP_IF_NOT if op == "and" else JUMP_IF)
+            self._emit(POP)
+            self._compile_expr(node.children[2])
+            self._patch_jump(jump)
+            return
         self._compile_expr(node.children[0])
         self._compile_expr(node.children[2])
         op_map = {
@@ -1504,6 +1689,13 @@ class BytecodeCompiler:
             "term_vline": 72,
             "term_getstr": 73,
             "term_attr": 74,
+            "any": 75,
+            "all": 76,
+            "map": 77,
+            "filter": 78,
+            "divmod": 79,
+            "pow": 80,
+            "iter": 81,
         }
         kwargs = [c for c in node.children if c.type == "KWARG"]
         starred = [c for c in node.children if c.type in ("STAR", "DSTAR")]
@@ -1535,8 +1727,11 @@ class BytecodeCompiler:
                 parts = fn.rsplit(".", 1)
                 self._compile_simple_expr(parts[0])  # receiver: obj, call, literal…
                 self._emit(GET_ATTR, self._add_const(parts[1]))  # pop obj, push bound method
-            else:
+            elif fn.isidentifier():
                 self._compile_name(fn)
+            else:
+                # Arbitrary callee: `mk(10)(5)`, `d['f'](2)`, `(lambda x: x)(1)`.
+                self._compile_simple_expr(fn)
             if not kwargs and not starred:
                 for child in node.children:
                     self._compile_expr(child)
@@ -1795,17 +1990,10 @@ class BytecodeCompiler:
 
     def _expr_INDEX(self, node: ASTNode):
         val = str(node.value)
-        # Find the first top-level bracket
-        depth = 0
-        bracket = -1
-        for i, ch in enumerate(val):
-            if ch == "[" and depth == 0:
-                bracket = i
-                break
-            elif ch == "[":
-                depth += 1
-            elif ch == "]":
-                depth -= 1
+        # The OUTERMOST subscript is the `[` matching the final `]`.
+        # Using the first `[` broke nested subscripts: `xs[i][0]` put
+        # `i][0` into the index expression ("undefined global `i][0`").
+        bracket = self._matching_open_bracket(val, len(val) - 1) if val.endswith("]") else -1
         if bracket >= 0:
             obj_name = val[:bracket].strip()
             # The receiver can be a name, a call, a literal or a chain.
@@ -1851,6 +2039,8 @@ class BytecodeCompiler:
         old_scope = self._scope_stack
         old_declared_globals = self._declared_globals
         self._declared_globals = set()
+        old_declared_nonlocals = self._declared_nonlocals
+        self._declared_nonlocals = set()
         self._scope_stack = [{}]
         for a in fn.arg_names:
             self._declare_var(a)
@@ -1862,6 +2052,7 @@ class BytecodeCompiler:
         self._current_fn = old_fn
         self._scope_stack = old_scope
         self._declared_globals = old_declared_globals
+        self._declared_nonlocals = old_declared_nonlocals
         fn_idx = len(self.module.functions)
         self.module.functions.append(fn)
         self._emit(MAKE_FN, fn_idx)
@@ -1904,7 +2095,11 @@ class BytecodeCompiler:
         Anything else creates a local binding — otherwise `mut s: Int` inside a
         function would silently overwrite a module-level `s`.
         """
-        return self._current_fn is None or name in self._declared_globals
+        return (
+            self._current_fn is None
+            or name in self._declared_globals
+            or name in self._declared_nonlocals
+        )
 
     def _store_var(self, name: str):
         """Pop the stack into `name`, choosing the global or local slot."""
@@ -1970,8 +2165,13 @@ class BytecodeCompiler:
                 inner = expr[1:matched_end]
                 self._emit(LOAD_CONST, self._add_const(inner))
                 return
-        # list literal / comprehension
-        if expr.startswith("[") and expr.endswith("]"):
+        # list literal / comprehension — only when the final `]` closes the
+        # opening `[` (not a subscript chain like `[1, 2][::-1]`).
+        if (
+            expr.startswith("[")
+            and expr.endswith("]")
+            and self._matching_close_bracket(expr, 0) == len(expr) - 1
+        ):
             inner = expr[1:-1]
             if self._is_comprehension(inner):
                 self._compile_comprehension("list", inner)
@@ -1989,7 +2189,11 @@ class BytecodeCompiler:
                     self._emit(LIST_APPEND)
             return
         # dict / set literal
-        if expr.startswith("{") and expr.endswith("}"):
+        if (
+            expr.startswith("{")
+            and expr.endswith("}")
+            and self._matching_close_bracket(expr, 0) == len(expr) - 1
+        ):
             inner = expr[1:-1]
             if self._is_comprehension(inner):
                 self._compile_comprehension("dict" if ":" in inner.split(" for ")[0] else "set", inner)
@@ -2052,18 +2256,30 @@ class BytecodeCompiler:
                     self._compile_simple_expr(arg)
                 self._emit1(CALL, len(args))
                 return
-        # function call: name(args) — fn pushed first, then args
-        if "(" in expr and expr.endswith(")"):
-            paren_idx = self._find_top_level_paren(expr)
-            if paren_idx is not None:
-                # Find the matching close paren
-                close_idx = self._find_matching_paren(expr, paren_idx)
-                if close_idx is None or close_idx != len(expr) - 1:
-                    paren_idx = None  # Not a top-level function call
-            if paren_idx is not None:
+        # lambda literal: `lambda x, y: body`
+        if expr.startswith("lambda "):
+            rest = expr[len("lambda ") :]
+            lp, body_text = self._split_top_level_colon(rest)
+            if body_text is not None:
+                params = lp.strip()
+                arg_names = [p.strip() for p in self._parse_list_items(params) if p.strip()]
+                self._expr_LAMBDA(
+                    ASTNode(
+                        "LAMBDA",
+                        value=", ".join(arg_names),
+                        children=[ASTNode("EXPRESSION", value=body_text.strip())],
+                    )
+                )
+                return
+        # function call: receiver(args) — the call is the OUTERMOST construct,
+        # so find the `(` matching the final `)`. This supports chained calls
+        # (`mk(10)(5)`, `A().f().g()`) and callable receivers (`d['f'](2)`).
+        if expr.endswith(")"):
+            paren_idx = self._matching_open_paren(expr, len(expr) - 1)
+            if paren_idx is not None and paren_idx > 0:
+                close_idx = len(expr) - 1
                 fn_name = expr[:paren_idx].strip()
-                dotted_ok = "." in fn_name and all(p.isidentifier() for p in fn_name.split("."))
-                if fn_name.isidentifier() or dotted_ok:
+                if fn_name:
                     args_str = expr[paren_idx + 1 : close_idx].strip()
                     args = self._parse_list_items(args_str) if args_str else []
                     builtin_map = {
@@ -2115,18 +2331,22 @@ class BytecodeCompiler:
                         "term_vline": 72,
                         "term_getstr": 73,
                         "term_attr": 74,
+                        "any": 75,
+                        "all": 76,
+                        "map": 77,
+                        "filter": 78,
+                        "divmod": 79,
+                        "pow": 80,
+                        "iter": 81,
                     }
                     if fn_name in builtin_map:
                         for a in args:
                             self._compile_simple_expr(a.strip())
                         self._emit2(INTRINSIC, builtin_map[fn_name], len(args))
                     else:
-                        if dotted_ok:
-                            receiver, attr = fn_name.rsplit(".", 1)
-                            self._compile_simple_expr(receiver)
-                            self._emit(GET_ATTR, self._add_const(attr))
-                        else:
-                            self._compile_name(fn_name)
+                        # Any receiver expression: `f(1)(2)`, `A().m()`, `'x'.upper()`,
+                        # `d['k'](1)` — compile the callee, then the args.
+                        self._compile_simple_expr(fn_name)
                         for a in args:
                             self._compile_simple_expr(a.strip())
                         self._emit1(CALL, len(args))
@@ -2138,6 +2358,18 @@ class BytecodeCompiler:
             self._compile_simple_expr(right)
             self._emit(DUP)
             self._store_var(name)
+            return
+        # ternary: `a if cond else b` (top-level)
+        ternary = self._split_top_level_ternary(expr)
+        if ternary is not None:
+            true_expr, cond_expr, false_expr = ternary
+            self._compile_simple_expr(cond_expr)
+            jf = self._emit_jump(JUMP_IF_NOT)
+            self._compile_simple_expr(true_expr)
+            end = self._emit_jump(JUMP)
+            self._patch_jump(jf)
+            self._compile_simple_expr(false_expr)
+            self._patch_jump(end)
             return
         # tuple literal: "1, 2" (top-level commas, no enclosing brackets)
         if self._has_top_level_comma(expr):
@@ -2153,6 +2385,14 @@ class BytecodeCompiler:
             left = expr[:idx].strip()
             right = expr[idx + len(op_str) :].strip()
             if left and right:
+                if op_str in ("and", "or"):
+                    self._compile_simple_expr(left)
+                    self._emit(DUP)
+                    jump = self._emit_jump(JUMP_IF_NOT if op_str == "and" else JUMP_IF)
+                    self._emit(POP)
+                    self._compile_simple_expr(right)
+                    self._patch_jump(jump)
+                    return
                 self._compile_simple_expr(left)
                 self._compile_simple_expr(right)
                 self._emit(opcode)
@@ -2253,6 +2493,78 @@ class BytecodeCompiler:
                 return True
         return False
 
+    def _matching_close_bracket(self, expr: str, open_idx: int) -> "int | None":
+        """Index of the bracket matching the opener at `open_idx`, or None."""
+        pairs = {"[": "]", "{": "}", "(": ")"}
+        if open_idx >= len(expr) or expr[open_idx] not in pairs:
+            return None
+        close_ch = pairs[expr[open_idx]]
+        depth = 0
+        quote = None
+        for i in range(open_idx, len(expr)):
+            ch = expr[i]
+            if quote:
+                if ch == quote and (i == 0 or expr[i - 1] != "\\"):
+                    quote = None
+                continue
+            if ch in ('"', "'"):
+                quote = ch
+            elif ch == expr[open_idx]:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+                if depth == 0:
+                    return i
+        return None
+
+    def _matching_open_paren(self, expr: str, close_idx: int) -> "int | None":
+        """Index of the `(` matching the `)` at `close_idx`, or None."""
+        depth = 0
+        quote = None
+        i = close_idx
+        while i >= 0:
+            ch = expr[i]
+            if quote:
+                if ch == quote and (i == 0 or expr[i - 1] != "\\"):
+                    quote = None
+            elif ch in "\"'":
+                quote = ch
+            elif ch == ")":
+                depth += 1
+            elif ch == "(":
+                depth -= 1
+                if depth == 0:
+                    return i
+            i -= 1
+        return None
+
+    def _split_top_level_ternary(self, expr: str) -> "tuple[str, str, str] | None":
+        """Split `a if cond else b` at bracket/quote depth 0."""
+        depth = 0
+        quote = None
+        if_pos = None
+        for i, ch in enumerate(expr):
+            if quote:
+                if ch == quote and (i == 0 or expr[i - 1] != "\\"):
+                    quote = None
+                continue
+            if ch in ('"', "'"):
+                quote = ch
+            elif ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+            elif depth == 0 and if_pos is None and expr.startswith(" if ", i):
+                if_pos = i
+            elif depth == 0 and if_pos is not None and expr.startswith(" else ", i):
+                true_expr = expr[:if_pos].strip()
+                cond_expr = expr[if_pos + 4 : i].strip()
+                false_expr = expr[i + 6 :].strip()
+                if true_expr and cond_expr and false_expr:
+                    return true_expr, cond_expr, false_expr
+                return None
+        return None
+
     def _find_top_level_paren(self, expr: str) -> "int | None":
         """Find the position of the first top-level '(' in the expression."""
         depth = 0
@@ -2326,6 +2638,14 @@ class BytecodeCompiler:
                     continue
                 for op_str, opcode in ops_sorted:
                     if expr[i : i + len(op_str)] == op_str:
+                        # Word operators (`and`, `or`, `in`) need identifier
+                        # boundaries: `p_expect_kind` is not `p_expect_k in d`.
+                        if op_str.isalpha():
+                            before = expr[i - 1] if i > 0 else " "
+                            after_pos = i + len(op_str)
+                            after = expr[after_pos] if after_pos < len(expr) else " "
+                            if before.isalnum() or before == "_" or after.isalnum() or after == "_":
+                                continue
                         # Verify this isn't part of a longer operator
                         # Check backward: prev char forming longer op
                         if i > 0 and len(op_str) == 1:
@@ -2367,9 +2687,9 @@ class BytecodeCompiler:
                 continue
             if ch in ('"', "'"):
                 in_string = ch
-            elif ch == "(":
+            elif ch in "([{":
                 depth += 1
-            elif ch == ")":
+            elif ch in ")]}":
                 depth -= 1
         return depth
 

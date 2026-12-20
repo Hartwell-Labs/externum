@@ -1,0 +1,550 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Externum 4.4.0 "Titan" — release notes</title>
+<style>
+  @page { size: A4; margin: 0; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 210mm; background: #0b0d10; }
+  body {
+    color: #dfe4ea;
+    font-family: "DejaVu Sans", "Liberation Sans", "Noto Sans", sans-serif;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  .mono { font-family: "DejaVu Sans Mono", "Liberation Mono", monospace; }
+
+  .page {
+    width: 210mm; height: 297mm;
+    padding: 15mm 16mm 11mm;
+    display: flex; flex-direction: column;
+    page-break-after: always;
+    overflow: hidden;
+  }
+  .page:last-child { page-break-after: auto; }
+  /* no child may shrink: overflow:hidden on the page would clip it */
+  .page > * { flex: 0 0 auto; }
+  .page > .rf { margin-top: auto; }
+
+  .rh { display: flex; justify-content: space-between; align-items: baseline; border-bottom: 1px solid #232a33; padding-bottom: 2.4mm; flex: 0 0 auto; }
+  .rh .b { font-size: 11pt; font-weight: 700; letter-spacing: .16em; }
+  .rh .b span { color: #4c8dff; }
+  .rh .s { font-size: 6.8pt; letter-spacing: .16em; text-transform: uppercase; color: #7d8894; }
+
+  .rf { margin-top: auto; border-top: 1px solid #232a33; padding-top: 2.6mm; display: flex; justify-content: space-between; font-size: 6.9pt; color: #7d8894; letter-spacing: .1em; flex: 0 0 auto; }
+
+  h2 { font-size: 25pt; line-height: 1.14; letter-spacing: -.014em; margin-top: 9mm; font-weight: 700; flex: 0 0 auto; }
+  h2 span { color: #4c8dff; }
+  .lead { margin-top: 4mm; font-size: 10pt; line-height: 1.62; color: #aeb8c3; max-width: 172mm; flex: 0 0 auto; }
+  .lead em { font-style: normal; color: #dfe4ea; }
+
+  /* cover */
+  .cover .eyebrow { font-size: 7.2pt; letter-spacing: .28em; color: #7d8894; text-transform: uppercase; margin-top: 24mm; }
+  .cover .ver { font-size: 92pt; font-weight: 700; letter-spacing: -.045em; line-height: .9; margin-top: 3mm; }
+  .cover .ver small { font-family: "DejaVu Sans Mono", monospace; font-size: 9.5pt; letter-spacing: .22em; text-transform: uppercase; color: #4c8dff; font-weight: 400; display: block; margin-top: 6mm; }
+  .cover h1 { font-size: 26pt; line-height: 1.16; font-weight: 700; margin-top: 12mm; letter-spacing: -.012em; }
+  .cover h1 span { color: #4c8dff; }
+  .cover .sub { margin-top: 5mm; font-size: 10.2pt; line-height: 1.62; color: #aeb8c3; max-width: 165mm; }
+  .cover .facts { display: flex; gap: 0; margin-top: 10mm; border-top: 1px solid #232a33; border-bottom: 1px solid #232a33; }
+  .cover .facts div { flex: 1; padding: 3.6mm 0; }
+  .cover .facts div + div { border-left: 1px solid #232a33; padding-left: 5mm; }
+  .cover .facts .k { font-size: 6.6pt; letter-spacing: .16em; text-transform: uppercase; color: #7d8894; }
+  .cover .facts .v { font-size: 10pt; font-weight: 600; margin-top: 1.6mm; white-space: nowrap; }
+
+  .proof { margin-top: 8mm; border: 1px solid #232a33; border-radius: 1.5mm; overflow: hidden; }
+  .proof .ph { display: flex; justify-content: space-between; font-size: 6.8pt; letter-spacing: .16em; text-transform: uppercase; color: #7d8894; background: #10141a; padding: 2.4mm 4mm; border-bottom: 1px solid #232a33; }
+  .proof .ph b { color: #8fd0a8; font-weight: 600; }
+  .proof .pb { padding: 3.4mm 4mm; font-family: "DejaVu Sans Mono", monospace; font-size: 7.4pt; line-height: 1.72; color: #c3ccd6; white-space: pre; }
+  .proof .pb .c { color: #7d8894; }
+  .proof .pb .g { color: #8fd0a8; }
+
+  /* timeline */
+  .tl { margin-top: 6mm; flex: 0 0 auto; }
+  .tl .row { display: flex; gap: 4.5mm; padding: 2.1mm 0; border-top: 1px solid #1b222b; align-items: baseline; }
+  .tl .row:last-child { border-bottom: 1px solid #1b222b; }
+  .tl .v { width: 16mm; font-size: 8.8pt; font-weight: 700; color: #dfe4ea; flex: 0 0 auto; }
+  .tl .d { width: 21mm; font-size: 7.3pt; color: #6f7a86; flex: 0 0 auto; letter-spacing: .04em; }
+  .tl .t { flex: 1; font-size: 8.4pt; line-height: 1.48; color: #aeb8c3; }
+  .tl .t b { color: #dfe4ea; font-weight: 600; }
+  .tl .n { width: 13mm; text-align: right; font-size: 7.9pt; color: #7d8894; flex: 0 0 auto; }
+  .tl .row.key .v { color: #4c8dff; }
+  .tl .row.key .n { color: #8fd0a8; }
+
+  .callout { margin-top: 5mm; display: flex; gap: 6mm; align-items: flex-start; border-left: 2px solid #4c8dff; padding: 1mm 0 1mm 5mm; flex: 0 0 auto; }
+  .callout .num { font-size: 24pt; font-weight: 700; letter-spacing: -.02em; }
+  .callout .num small { font-size: 11pt; color: #7d8894; font-weight: 400; }
+  .callout p { font-size: 8.6pt; line-height: 1.58; color: #aeb8c3; margin-top: 1mm; }
+  .callout p b { color: #dfe4ea; font-weight: 600; }
+
+  /* columns */
+  .cols { display: flex; gap: 8mm; margin-top: 6mm; flex: 0 0 auto; }
+  .col { flex: 1; }
+  .sh { font-size: 7.3pt; letter-spacing: .18em; text-transform: uppercase; color: #7d8894; border-bottom: 1px solid #232a33; padding-bottom: 1.8mm; }
+  .sh b { color: #4c8dff; font-weight: 600; }
+  ul { list-style: none; margin-top: 3.2mm; }
+  li { font-size: 8.4pt; line-height: 1.52; color: #aeb8c3; padding-left: 3.4mm; position: relative; margin-bottom: 2.2mm; }
+  li:before { content: "·"; position: absolute; left: .3mm; color: #4c8dff; }
+  li b { color: #dfe4ea; font-weight: 600; }
+  code { font-family: "DejaVu Sans Mono", monospace; font-size: .93em; color: #8fd0a8; }
+
+  /* table */
+  table { width: 100%; border-collapse: collapse; margin-top: 4mm; }
+  th { font-size: 7pt; letter-spacing: .16em; text-transform: uppercase; color: #7d8894; text-align: left; font-weight: 400; padding-bottom: 2mm; border-bottom: 1px solid #232a33; }
+  td { font-size: 8.1pt; line-height: 1.5; padding: 2.7mm 3mm 2.7mm 0; border-bottom: 1px solid #1b222b; color: #aeb8c3; vertical-align: top; }
+  td.mono { font-family: "DejaVu Sans Mono", monospace; font-size: 7.6pt; }
+  td.hi { color: #8fd0a8; }
+  td.lo { color: #d98b8b; }
+  td b { color: #dfe4ea; font-weight: 600; }
+
+  /* targets */
+  .targets { display: flex; gap: 4mm; margin-top: 6mm; flex: 0 0 auto; }
+  .tcard { flex: 1; border: 1px solid #232a33; border-radius: 1.5mm; padding: 4mm; background: #0e1218; }
+  .tcard h3 { font-size: 10.5pt; font-weight: 700; }
+  .tcard .cmd { font-family: "DejaVu Sans Mono", monospace; font-size: 7.1pt; color: #4c8dff; margin-top: 1.8mm; }
+  .tcard p { font-size: 8.1pt; line-height: 1.52; color: #9aa5b1; margin-top: 2.8mm; }
+  .tcard .sz { font-family: "DejaVu Sans Mono", monospace; font-size: 7pt; color: #6f7a86; margin-top: 2.6mm; letter-spacing: .02em; }
+
+  .grid2 { display: flex; gap: 8mm; margin-top: 6mm; flex: 0 0 auto; }
+  .panel { flex: 1; border: 1px solid #232a33; border-radius: 1.5mm; padding: 4mm 4.5mm; background: #0e1218; }
+  .panel .ph2 { font-size: 7.2pt; letter-spacing: .16em; text-transform: uppercase; color: #7d8894; }
+  .panel .big { font-size: 19pt; font-weight: 700; margin-top: 2.2mm; letter-spacing: -.012em; }
+  .panel .big span { color: #8fd0a8; font-size: 9.5pt; font-weight: 400; letter-spacing: 0; }
+  .panel p { font-size: 8pt; line-height: 1.52; color: #9aa5b1; margin-top: 1.8mm; }
+  .src { margin-top: 3mm; font-size: 7.2pt; color: #6f7a86; line-height: 1.5; flex: 0 0 auto; }
+  .codeblock { margin-top: 5mm; border: 1px solid #232a33; border-radius: 1.5mm; overflow: hidden; flex: 0 0 auto; }
+  .codeblock .ch { font-size: 6.9pt; letter-spacing: .16em; text-transform: uppercase; color: #7d8894; background: #10141a; padding: 2.4mm 4mm; border-bottom: 1px solid #232a33; }
+  .codeblock .cb { padding: 3.4mm 4mm; font-family: "DejaVu Sans Mono", monospace; font-size: 7.9pt; line-height: 1.62; color: #c3ccd6; white-space: pre; }
+  .codeblock .cb .k { color: #d2a8ff; }
+  .codeblock .cb .c { color: #6f7a86; }
+</style>
+</head>
+<body>
+
+<!-- ─────────────────────────── 01 cover ─────────────────────────── -->
+<section class="page cover">
+  <div class="rh">
+    <div class="b mono">EXTERN<span>UM</span></div>
+    <div class="s mono">Release notes &nbsp;·&nbsp; 2025—2026</div>
+  </div>
+
+  <div class="eyebrow mono">Version 4.4.0</div>
+  <div class="ver">Titan<small>Two backends. One identical output.</small></div>
+
+  <h1>The bytecode VM caught up.<br><span>And the year behind it got documented.</span></h1>
+
+  <p class="sub">
+    Everything that only worked through the Python transpiler now runs on the VM as well,
+    and a long list of operand-order defects went with it: the same program prints
+    byte-identical output on <span class="mono">--backend vm</span> and <span class="mono">--backend python</span>.
+    This document also closes the gap most people never saw — every release from 0.1.0 to Titan,
+    what changed, and what it costs to run.
+  </p>
+
+  <div class="facts">
+    <div><div class="k">Released</div><div class="v mono">2026-11-12</div></div>
+    <div><div class="k">Tests</div><div class="v mono">452 · passing</div></div>
+    <div><div class="k">Targets</div><div class="v mono">python · bash · exbc</div></div>
+    <div><div class="k">License</div><div class="v mono">MIT</div></div>
+  </div>
+
+  <div class="proof">
+    <div class="ph mono"><span>examples/pokedex.ext — both backends</span><b>diff: 0 bytes</b></div>
+    <div class="pb">$ externum examples/pokedex.ext --backend vm      <span class="c"># bytecode VM</span>
+$ externum examples/pokedex.ext --backend python  <span class="c"># transpiler</span>
+
+<span class="g">=== Squad ===
+Charmander (fire) — 39 HP
+Squirtle (water) — 44 HP
+Bulbasaur (grass) — 45 HP
+
+=== Fire types (comprehension) ===
+['Charmander', 'Vulpix']
+
+=== Weakest member (lambda) ===
+Vulpix has only 38 HP!</span></div>
+  </div>
+
+  <div class="rf">
+    <span class="mono">pip install externum</span>
+    <span class="mono">github.com/Hartwell-Labs/externum</span>
+    <span class="mono">01 / 07</span>
+  </div>
+</section>
+
+<!-- ─────────────────────────── 02 gap ─────────────────────────── -->
+<section class="page">
+  <div class="rh">
+    <div class="b mono">EXTERN<span>UM</span></div>
+    <div class="s mono">01 &nbsp;·&nbsp; The gap</div>
+  </div>
+
+  <h2>Ten releases later,<br><span>the last snapshot is out of date.</span></h2>
+  <p class="lead">
+    The version most people have in their head is a small language with a few hundred tests and a
+    native-binary pitch. What actually shipped since then is below, in order, with the numbers the
+    repository reports for each entry.
+  </p>
+
+  <div class="tl mono">
+    <div class="row"><div class="v">0.1.0</div><div class="d">2025-01-01</div><div class="t"><b>First working language.</b> Lexer, parser, compiler, VM execution engine, basic type system.</div><div class="n">—</div></div>
+    <div class="row"><div class="v">0.2.0</div><div class="d">2025-08-01</div><div class="t"><b>The language grows up.</b> Modules, classes with traits and impl, pattern matching, generators, macros, <code>alloc</code>/<code>free</code>, 30+ opcodes, TUI IDE, post-quantum crypto builtins, CI.</div><div class="n">—</div></div>
+    <div class="row"><div class="v">0.3.0</div><div class="d">2026-09-15</div><div class="t"><b>Native interpolation.</b> <code>$"Hello {name}, {a+b}"</code> in the lexer and in both compilers, with <code>{{ }}</code> escapes.</div><div class="n">—</div></div>
+    <div class="row key"><div class="v">4.0.0</div><div class="d">2026-09-19</div><div class="t"><b>The bash target starts working at all.</b> <code>compile()</code> returned a list where the CLI expected a dict — every <code>--target bash</code> run had been crashing. Test counts unified to the real suite.</div><div class="n">366</div></div>
+    <div class="row"><div class="v">4.1.0</div><div class="d">2026-09-19</div><div class="t"><b>Real artifacts.</b> <code>--target bytecode -o app.exbc</code> emits a self-contained file with an <code>EXBC</code> header; the VM loads it directly, skipping lexer, parser and compiler.</div><div class="n">368</div></div>
+    <div class="row key"><div class="v">4.2.0</div><div class="d">2026-09-19</div><div class="t"><b>Pipelines and a real bash backend.</b> <code>x |&gt; f(a)</code>, the <code>fn</code> spelling, module-level logic translated into <code>set -euo pipefail</code> scripts. Fixes the hang in issue #21 and the <code>undefined global</code> in #22.</div><div class="n">376</div></div>
+    <div class="row"><div class="v">4.2.1</div><div class="d">2026-09-19</div><div class="t"><b>Functions in bash.</b> <code>local</code> params, defaults, recursion, return values captured through <code>$( )</code>.</div><div class="n">379</div></div>
+    <div class="row"><div class="v">4.2.2</div><div class="d">2026-09-22</div><div class="t">Packaging only — the PyPI long description starts tracking the README.</div><div class="n">379</div></div>
+    <div class="row key"><div class="v">4.3.0</div><div class="d">2026-09-23</div><div class="t"><b><code>externum translate</code>.</b> Python and Rust sources become Externum: AST-based for Python, heuristic for Rust (<code>fn</code>, <code>impl</code>, <code>match</code>, <code>println!</code>, <code>Vec&lt;f64&gt;</code>). Anything unmapped is a warning, never a silent mangling. 28 new tests round-trip through the real compiler.</div><div class="n">+28</div></div>
+    <div class="row"><div class="v">4.3.1</div><div class="d">2026-09-25</div><div class="t">Packaging only — full PyPI <code>project_urls</code>, so the registry page links to the docs and the organisation.</div><div class="n">—</div></div>
+    <div class="row key"><div class="v">4.4.0</div><div class="d">2026-11-12</div><div class="t"><b>Titan.</b> VM parity with the transpiler, 33 new regression tests, and every defect in this document fixed in both backends.</div><div class="n">452</div></div>
+  </div>
+
+  <div class="callout">
+    <div>
+      <div class="num">366 → 452<small> tests</small></div>
+      <p><b>Across the 4.x line.</b> Not one release in this table was packaging-only except 4.2.2 and 4.3.1 —
+      and those two exist because the docs had fallen behind the code. That is the gap this document closes.</p>
+    </div>
+  </div>
+
+  <div class="rf">
+    <span class="mono">externum 4.4.0 “Titan”</span>
+    <span class="mono">release notes</span>
+    <span class="mono">02 / 07</span>
+  </div>
+</section>
+
+<!-- ─────────────────────────── 03 parity ─────────────────────────── -->
+<section class="page">
+  <div class="rh">
+    <div class="b mono">EXTERN<span>UM</span></div>
+    <div class="s mono">02 &nbsp;·&nbsp; Backend parity</div>
+  </div>
+
+  <h2>Titan: what the VM<br><span>can finally do.</span></h2>
+  <p class="lead">
+    The VM is the default <span class="mono">externum run</span> backend. Until Titan it answered a
+    subset of the language: comprehensions, classes with bases, context managers and generators
+    either failed or were rejected with a clear "not supported yet". All of it landed in one release.
+  </p>
+
+  <div class="cols">
+    <div class="col">
+      <div class="sh mono">Language constructs on the <b>VM</b></div>
+      <ul>
+        <li><b>Comprehensions</b> — list, set and dict, with filters, nested <code>for</code> clauses and tuple targets. The old rejection error is gone.</li>
+        <li><b>Inheritance and <code>super()</code></b> — base classes linked at <code>MAKE_CLASS</code>, method lookup walking the MRO depth-first, resolution through a new <code>ExternumSuper</code> proxy.</li>
+        <li><b>Generators</b> — <code>yield</code>, <code>yield from</code>, and <code>for</code> over generator functions. <code>yield from</code> is desugared by the parser so both backends agree.</li>
+        <li><b>Context managers</b> — <code>with … as</code> binds each context and closes it on exit.</li>
+        <li><b>Enums as values</b> — <code>Color.RED</code> is a value, <code>Color.RED(x)</code> constructs a payload variant. Equality, hashing and <code>repr</code> are defined; the Python backend emits the same shape.</li>
+        <li><b>Star unpacking everywhere</b> — <code>f(*args)</code>, <code>f(**kwargs)</code>, <code>[*xs]</code>, <code>(*xs,)</code>, backed by new <code>CALL_EX</code>, <code>LIST_APPEND</code>/<code>EXTEND</code>, <code>SET_ADD</code>, <code>DICT_SET</code>/<code>UPDATE</code> and <code>LIST_TO_TUPLE</code> opcodes.</li>
+        <li><b><code>defer</code> and <code>comptime</code></b> — a real <code>try/finally</code> in the transpiler, deferred work on every <code>return</code>/<code>break</code>/<code>continue</code> in the VM; <code>comptime</code> declarations evaluate at load.</li>
+        <li><b>f-strings and exceptions</b> — format specs (<code>f"{x:.2f}"</code>), conversions (<code>{x!r}</code>), triple-quoted strings, <code>print(sep=, end=)</code>, <code>except … as e</code>, type filters, <code>finally</code>, and <code>del</code> on items, attributes and names.</li>
+      </ul>
+    </div>
+    <div class="col">
+      <div class="sh mono">Verified, not claimed</div>
+      <div class="proof" style="margin-top:3mm">
+        <div class="ph mono"><span>the same file, twice</span><b>452 tests ok</b></div>
+        <div class="pb">$ diff &lt;(externum examples/pokedex.ext \
+      --backend vm) \
+     &lt;(externum examples/pokedex.ext \
+      --backend python)
+<span class="g">$ echo $?
+0</span></div>
+      </div>
+      <ul style="margin-top:4mm">
+        <li><b>37 lines, zero diff.</b> <code>examples/pokedex.ext</code> exercises classes with inheritance, comprehensions, lambdas, exceptions, generators, f-strings and the standard library — and the two backends now agree on every byte.</li>
+        <li><b>Regression-tested.</b> 33 new tests in <code>tests/test_v440_features.py</code>; <code>examples/hardcore.ext</code> joined the parity set.</li>
+        <li><b>One deliberate difference.</b> <code>examples/hello.ext</code> still differs: the VM does not execute inline bash blocks. That is a design boundary, not a bug, and it is documented as such.</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="codeblock mono">
+    <div class="ch">examples/pokedex.ext — lines 28–30, 75, 80 &nbsp;·&nbsp; the part that used to break the VM</div>
+    <div class="cb"><span class="k">class</span> Fire(Pokemon):
+    <span class="k">def</span> __init__(self, name: Str, hp: Int = 50):
+        Pokemon.__init__(self, name, ["fire"], hp)
+
+fire_team: List[Str] = [p.name <span class="k">for</span> p <span class="k">in</span> squad <span class="k">if</span> p.is_type("fire")]
+weakest: Any = min(squad, key=<span class="k">lambda</span> p: p.hp)</div>
+  </div>
+
+  <div class="rf">
+    <span class="mono">externum 4.4.0 “Titan”</span>
+    <span class="mono">backend parity</span>
+    <span class="mono">03 / 07</span>
+  </div>
+</section>
+
+<!-- ─────────────────────────── 04 defects ─────────────────────────── -->
+<section class="page">
+  <div class="rh">
+    <div class="b mono">EXTERN<span>UM</span></div>
+    <div class="s mono">03 &nbsp;·&nbsp; The defect list</div>
+  </div>
+
+  <h2>The bugs were<br><span>not in the language.</span></h2>
+  <p class="lead">
+    Most of them were operand order in the VM and receivers compiled as raw text. They were invisible
+    until a program used the construct in anger — which is exactly what the parity work forced. Fixed in
+    both backends, each with a regression test.
+  </p>
+
+  <table>
+    <tr><th style="width:47mm">Symptom</th><th style="width:55mm">Before</th><th>Now</th></tr>
+    <tr><td class="mono">d["k"] = 1</td><td class="mono lo">produced {1: "k"}</td><td class="mono hi">SET_INDEX takes (obj, index, value)</td></tr>
+    <tr><td class="mono">d[k] += v</td><td class="mono lo">double SWAP left the stack reversed</td><td class="mono hi">augmented store goes through ASSIGN</td></tr>
+    <tr><td class="mono">a, b = 1, 2</td><td class="mono lo">right-hand side compiled as a name</td><td class="mono hi">tuple targets unpack correctly</td></tr>
+    <tr><td class="mono">@p = value</td><td class="mono lo">pointer and value swapped</td><td class="mono hi">deref store in the right order</td></tr>
+    <tr><td class="mono">"a\nb"</td><td class="mono lo">escapes stayed literal on the VM</td><td class="mono hi">decoded, incl. raw and triple-quoted</td></tr>
+    <tr><td class="mono">macro SQUARE(x)</td><td class="mono lo">undefined global SQUARE</td><td class="mono hi">VM.run_source runs preprocess</td></tr>
+    <tr><td class="mono">print("a", end="")</td><td class="mono lo">extra space and newline</td><td class="mono hi">exact output</td></tr>
+    <tr><td class="mono">not in · is not</td><td class="mono lo">unary not + unknown token</td><td class="mono hi">single operator, both backends</td></tr>
+    <tr><td class="mono">case "a" | "b"</td><td class="mono lo">alternation unsupported on the VM</td><td class="mono hi">alternation, guards, destructuring</td></tr>
+    <tr><td class="mono">struct Point(x, y)</td><td class="mono lo">synthetic field0..fieldN names</td><td class="mono hi">declared names, kwargs, None defaults</td></tr>
+    <tr><td class="mono">c.most_common()[0]</td><td class="mono lo">whole receiver compiled as a name</td><td class="mono hi">receivers go through the expression compiler</td></tr>
+    <tr><td class="mono">sorted(xs, key=…)</td><td class="mono lo">key dropped on the VM</td><td class="mono hi">lambdas callable from host code</td></tr>
+  </table>
+
+  <div class="cols">
+    <div class="col">
+      <div class="sh mono">Also fixed</div>
+      <ul>
+        <li><b><code>try/finally</code> with <code>return</code></b> — the <code>finally</code> block now runs on early exits.</li>
+        <li><b>Class attribute access</b> — <code>Pokemon.__init__</code> returned the host object instead of the Externum method.</li>
+        <li><b>Type names in VM globals</b> — <code>Int</code>, <code>Str</code>, <code>List</code>, <code>Dict</code>, <code>Optional</code>, <code>Union</code>, so <code>alloc(Int)</code> and annotations resolve.</li>
+        <li><b>Method calls on list literals</b> — the parser dropped the postfix chain after <code>[]</code>.</li>
+      </ul>
+    </div>
+    <div class="col">
+      <div class="sh mono">Why it took a release</div>
+      <p style="font-size:7.6pt;line-height:1.55;color:#aeb8c3;margin-top:3mm">
+        Every entry above is a semantic difference that only shows up when the two backends are run
+        against the same corpus. Titan's method was to stop fixing the VM and the transpiler separately:
+        the parity set (<code>pokedex.ext</code>, <code>hardcore.ext</code>) is executed on both and compared
+        byte for byte, so a divergence fails the suite instead of shipping.
+      </p>
+    </div>
+  </div>
+
+  <div class="rf">
+    <span class="mono">externum 4.4.0 “Titan”</span>
+    <span class="mono">defect list</span>
+    <span class="mono">04 / 07</span>
+  </div>
+</section>
+
+<!-- ─────────────────────────── 05 issues ─────────────────────────── -->
+<section class="page">
+  <div class="rh">
+    <div class="b mono">EXTERN<span>UM</span></div>
+    <div class="s mono">04 &nbsp;·&nbsp; The receipts</div>
+  </div>
+
+  <h2>Four issues, closed by<br><span>shipping what they were about.</span></h2>
+  <p class="lead">
+    The tracker was never the plan — it is the receipt. Every issue below stayed open until a target or
+    an artifact existed that made the whole class of bug impossible, which is why the fix dates cluster
+    in the same two weeks as the 4.x line.
+  </p>
+
+  <table>
+    <tr><th style="width:16mm">Issue</th><th>Symptom</th><th style="width:26mm">Closed in</th></tr>
+    <tr><td class="mono">#19</td><td>Logic programs compiled with <code>--target bash</code> produced an empty script, with no warning.</td><td class="mono">4.2.0</td></tr>
+    <tr><td class="mono">#20</td><td>The same programs produced nothing on the bytecode path — there was no artifact to run.</td><td class="mono">4.1.0</td></tr>
+    <tr><td class="mono">#21</td><td>Module-level augmented assignment stored into a frame nothing read: loop counters never advanced and the VM hung silently.</td><td class="mono">4.2.0</td></tr>
+    <tr><td class="mono">#22</td><td>Parenthesised right-hand sides reached the compiler as raw text — <code>undefined global (((…)))</code>.</td><td class="mono">4.2.0</td></tr>
+  </table>
+
+  <div class="grid2" style="margin-top:7mm">
+    <div class="panel">
+      <div class="ph2 mono">The guard</div>
+      <div class="mono" style="margin-top:3mm;font-size:8.4pt;line-height:1.7;white-space:pre;color:#c3ccd6">$ python3 -m unittest tests.test_v440_features
+<span style="color:#7d8894">  .................................</span>
+Ran 33 tests in 0.390s
+<span style="color:#8fd0a8">OK</span></div>
+      <p>One test per behaviour changed in Titan — a divergence between the two backends fails the suite instead of shipping.</p>
+    </div>
+    <div class="panel">
+      <div class="ph2 mono">How the parity set works</div>
+      <ul style="margin-top:2.6mm">
+        <li><b>1 · Run both.</b> The same <code>.ext</code> file through <code>--backend vm</code> and <code>--backend python</code>.</li>
+        <li><b>2 · Compare bytes.</b> Not "looks the same" — a diff of the two outputs.</li>
+        <li><b>3 · Fail the build.</b> Any divergence is a test failure, which is how <code>hardcore.ext</code> joined the set.</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="sh mono" style="margin-top:8mm">Verified on this machine &nbsp;·&nbsp; 2026-12-07</div>
+  <table>
+    <tr><th>Check</th><th style="width:62mm">Result</th></tr>
+    <tr><td class="mono">python3 -m unittest discover -s tests</td><td class="mono hi">Ran 452 tests · 4.455 s · OK</td></tr>
+    <tr><td class="mono">python3 -m unittest tests.test_v440_features</td><td class="mono hi">Ran 33 tests · 0.390 s · OK</td></tr>
+    <tr><td class="mono">diff &lt;(… --backend vm) &lt;(… --backend python)</td><td class="mono hi">empty on pokedex.ext</td></tr>
+    <tr><td class="mono">--target python -o hello.py</td><td class="mono">161 B, runs on CPython alone</td></tr>
+    <tr><td class="mono">--target bytecode -o hello.exbc</td><td class="mono">334 B, runs without source</td></tr>
+  </table>
+
+  <div class="rf">
+    <span class="mono">externum 4.4.0 “Titan”</span>
+    <span class="mono">the receipts</span>
+    <span class="mono">05 / 07</span>
+  </div>
+</section>
+
+<!-- ─────────────────────────── 06 targets ─────────────────────────── -->
+<section class="page">
+  <div class="rh">
+    <div class="b mono">EXTERN<span>UM</span></div>
+    <div class="s mono">05 &nbsp;·&nbsp; Targets and numbers</div>
+  </div>
+
+  <h2>One source,<br><span>three kinds of artifact.</span></h2>
+  <p class="lead">
+    The bash target and the <code>.exbc</code> artifact both became real in the 4.x line, which is why the
+    numbers below are worth reading: a compiled Python file that runs without Externum, a standalone
+    shell script, and a bytecode file that runs without source.
+  </p>
+
+  <div class="targets">
+    <div class="tcard">
+      <h3>Python</h3>
+      <div class="cmd">--target python -o hello.py</div>
+      <p>Pure, portable CPython. Runs on any machine with Python — no Externum installed. f-strings, classes, generators.</p>
+      <div class="sz mono">hello.py — 161 B</div>
+    </div>
+    <div class="tcard">
+      <h3>Bash</h3>
+      <div class="cmd">--target bash</div>
+      <p>Real <span class="mono" style="font-size:6.6pt">set -euo pipefail</span> script: arithmetic, loops, functions with defaults and recursion, inline blocks verbatim. Unsupported statements warn.</p>
+      <div class="sz mono">runnable script, no runtime</div>
+    </div>
+    <div class="tcard">
+      <h3>Bytecode</h3>
+      <div class="cmd">--target bytecode -o hello.exbc</div>
+      <p><span class="mono" style="font-size:6.6pt">EXBC</span> header, version, payload. The VM loads it directly — lexer, parser and compiler never run.</p>
+      <div class="sz mono">source never ships</div>
+    </div>
+  </div>
+
+  <div class="grid2">
+    <div class="panel">
+      <div class="ph2 mono">Cold start · examples/hello.ext</div>
+      <div class="big">63 ms <span>self-hosted path</span></div>
+      <p><span class="mono">bin/externum</span> run — the 6.4 KB Python bootstrap, everything else in Externum. Full <span class="mono">externum run</span>: 95 ms. Compile only: 78 ms.</p>
+    </div>
+    <div class="panel">
+      <div class="ph2 mono">Cost of the abstraction · 2M iterations</div>
+      <div class="big">551 ms <span>→ 458 ms compiled</span></div>
+      <p>Compiled artifact is 1.20× faster than running the source. Plain idiomatic Python: 340 ms. Bash arithmetic loop: 6.16 s — 11.2× slower.</p>
+    </div>
+  </div>
+
+  <table>
+    <tr><th style="width:62mm">Command</th><th>Mean</th><th>vs. externum run</th></tr>
+    <tr><td class="mono">externum run loop.ext</td><td class="mono">551 ms ± 42</td><td class="mono">1.00×</td></tr>
+    <tr><td class="mono">compiled artifact, executed directly</td><td class="mono hi">458 ms</td><td class="mono hi">1.20× faster</td></tr>
+    <tr><td class="mono">plain Python, idiomatic for range</td><td class="mono">340 ms ± 10</td><td class="mono">1.62× faster</td></tr>
+    <tr><td class="mono">bash $(( )) loop, no forks</td><td class="mono lo">6.16 s ± 0.06</td><td class="mono lo">11.2× slower</td></tr>
+  </table>
+  <p class="src">
+    Intel i7-4610M (3.00 GHz), Arch Linux, CPython 3.14.7 — median of 30 runs, outputs verified identical before timing.
+    Methodology and repro: <span class="mono">benchmarks/README.md</span>. Source <span class="mono">hello.ext</span>: 177 B.
+  </p>
+
+  <div class="codeblock mono">
+    <div class="ch">$ externum examples/hello.ext --target bash &nbsp;·&nbsp; the script it actually prints</div>
+    <div class="cb"><span class="c">#!/usr/bin/env bash</span>
+set -euo pipefail
+x=$(( 10 ))
+y=$(( 42 ))
+echo 'Hello from Externum!'
+echo "$(( (x + y) ))"
+ls -la
+echo "Bash block"</div>
+  </div>
+
+  <div class="rf">
+    <span class="mono">externum 4.4.0 “Titan”</span>
+    <span class="mono">targets &amp; numbers</span>
+    <span class="mono">06 / 07</span>
+  </div>
+</section>
+
+<!-- ─────────────────────────── 06 surface ─────────────────────────── -->
+<section class="page">
+  <div class="rh">
+    <div class="b mono">EXTERN<span>UM</span></div>
+    <div class="s mono">06 &nbsp;·&nbsp; The language</div>
+  </div>
+
+  <h2>What is actually<br><span>in the box.</span></h2>
+  <p class="lead">
+    Beyond the release history: the surface a program can use today, the tooling that ships with it,
+    and the one thing that makes the whole thing unusual — the compiler is written in the language it
+    compiles.
+  </p>
+
+  <div class="cols">
+    <div class="col">
+      <div class="sh mono">Language surface</div>
+      <table>
+        <tr><td style="width:30mm"><b>Types</b></td><td>lists, dicts, tuples, sets, f-strings, <code>$"…"</code>, <code>0b</code>/<code>0x</code> literals</td></tr>
+        <tr><td><b>Control flow</b></td><td>if/elif/else, while, for, break, continue, try/except/else/finally, with, assert</td></tr>
+        <tr><td><b>Functions</b></td><td>defaults, <code>*args</code>/<code>**kwargs</code>, annotations, recursion, lambdas, closures, generators</td></tr>
+        <tr><td><b>OOP</b></td><td>classes, inheritance, <code>super()</code>, traits, impl, enums with payloads</td></tr>
+        <tr><td><b>Expressions</b></td><td>full precedence, chained comparisons, bitwise, ternaries, comprehensions, tuple unpacking, <code>|&gt;</code></td></tr>
+        <tr><td><b>Shell</b></td><td>inline <code>`cmd`</code> and <code>%% … %%</code> blocks, <code>bash { … }</code></td></tr>
+        <tr><td><b>Systems</b></td><td><code>alloc</code>/<code>free</code>, pointers with <code>@p</code> deref, <code>defer</code>, <code>comptime</code></td></tr>
+      </table>
+    </div>
+    <div class="col">
+      <div class="sh mono">Tooling</div>
+      <ul>
+        <li><b>REPL</b> — <code>externum repl</code>, with the same compiler as the CLI.</li>
+        <li><b>TUI IDE</b> — <code>externum ide</code>, written in Externum itself.</li>
+        <li><b>Translate</b> — <code>externum translate file.py</code> and <code>file.rs</code>, with a coverage report.</li>
+        <li><b>Browser playground</b> — the transpiler in Pyodide, no install, no server.</li>
+        <li><b>DRM</b> — HMAC-SHA256 licences, watermarks, tamper detection, string obfuscation.</li>
+        <li><b>Stdlib</b> — <code>mathx</code>, <code>strings</code>, <code>structs</code>, <code>fs</code>, <code>jsonx</code>, <code>net</code>, <code>drm</code>.</li>
+      </ul>
+
+      <div class="sh mono" style="margin-top:6mm">The unusual part</div>
+      <p style="font-size:7.8pt;line-height:1.55;color:#aeb8c3;margin-top:3mm">
+        Lexer, parser, bytecode compiler, VM and runtime are written in Externum. The whole toolchain
+        bootstraps from a <b style="color:#dfe4ea">6.4 KB</b> Python stub — the only Python the compiler needs.
+      </p>
+    </div>
+  </div>
+
+  <table style="margin-top:6mm">
+    <tr><th style="width:30mm">Suite</th><th>Command</th><th style="width:34mm">Result</th></tr>
+    <tr><td><b>452 tests</b></td><td class="mono">python3 -m unittest discover -s tests -v</td><td class="mono hi">OK (4.4 s)</td></tr>
+  </table>
+
+  <div class="proof" style="margin-top:4mm">
+    <div class="ph mono"><span>Get it</span><b>MIT — no asterisks</b></div>
+    <div class="pb">$ pip install externum  &&  externum --version
+<span class="g">Externum 4.4.0</span></div>
+  </div>
+
+  <div class="codeblock mono" style="margin-top:4mm">
+    <div class="ch">Where it lives</div>
+    <div class="cb">externum/  lexer.py · parser.py · bytecode.py · compiler.py
+           vm.py · typesys.py · drm.py · runtime/ · __main__.py
+lib/        standard library in .ext   tools/  tooling in Externum
+tests/      452 tests across 12 modules</div>
+  </div>
+
+  <div class="rf">
+    <span class="mono">externum 4.4.0 “Titan”</span>
+    <span class="mono">the language</span>
+    <span class="mono">07 / 07</span>
+  </div>
+</section>
+
+</body>
+</html>

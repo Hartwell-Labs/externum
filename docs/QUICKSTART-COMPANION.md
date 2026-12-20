@@ -46,13 +46,13 @@ pip install externum && echo 'fn main() { print("hello") }' > hello.ext && exter
 ### One-liner — Build from source
 
 ```bash
-git clone https://github.com/BartoszOsiej/externum && cd externum && pip install -e ".[dev]" && pytest -q
+git clone https://github.com/Hartwell-Labs/externum && cd externum && pip install -e ".[dev]" && pytest -q
 ```
 
 ### One-liner — Triple-compile demo
 
 ```bash
-git clone https://github.com/BartoszOsiej/externum && cd externum && \
+git clone https://github.com/Hartwell-Labs/externum && cd externum && \
   externum compile --target python examples/hello.ext -o hello.py && \
   externum compile --target bash examples/hello.ext -o hello.sh && \
   externum compile --target native examples/hello.ext -o hello && \
@@ -62,7 +62,7 @@ git clone https://github.com/BartoszOsiej/externum && cd externum && \
 ### One-liner — Run full test suite
 
 ```bash
-git clone https://github.com/BartoszOsiej/externum && cd externum && pip install -e ".[dev]" && pytest tests/ -v --tb=short
+git clone https://github.com/Hartwell-Labs/externum && cd externum && pip install -e ".[dev]" && pytest tests/ -v --tb=short
 ```
 
 ### One-liner — Docker (all three targets)

@@ -38,6 +38,7 @@ Examples:
         default="python",
         help="Execution backend: python (default, transpile) or vm (native EXBC)",
     )
+    run_p.add_argument("--no-check", action="store_true", help="Skip the strict static checker (strict checks are on by default)")
     run_p.add_argument("--protect", action="store_true", help="Apply the DRM stack to the program before running")
     run_p.add_argument("--app-id", default=None, help="Application id for DRM")
     run_p.add_argument("--author", default=None, help="Author name for DRM")
@@ -52,6 +53,7 @@ Examples:
         "--target", choices=["python", "binary", "bash", "all", "bytecode"], default="all", help="Output target"
     )
     comp.add_argument("--output", "-o", help="Output file")
+    comp.add_argument("--no-check", action="store_true", help="Skip the strict static checker (strict checks are on by default)")
     comp.add_argument(
         "--protect",
         action="store_true",
@@ -76,6 +78,7 @@ Examples:
     vm_p = sub.add_parser("vm", help="Run an .ext program via the EXBC VM (alias for run --backend vm)")
     vm_p.add_argument("file", help="Source file to run")
     vm_p.add_argument("args", nargs="*", help="Arguments passed to the program")
+    vm_p.add_argument("--no-check", action="store_true", help="Skip the strict static checker (strict checks are on by default)")
 
     ide_p = sub.add_parser("ide", help="Launch the Externum TUI IDE")
     ide_p.add_argument("file", nargs="?", default=None, help="File to open (optional)")
@@ -179,7 +182,7 @@ def cmd_run(args) -> None:
                 "secret": args.secret or "externum-drm",
                 "build_id": args.build_id,
             }
-        Runtime().run_file(args.file, argv=args.args, protect=protect)
+        Runtime().run_file(args.file, argv=args.args, protect=protect, check=not getattr(args, "no_check", False))
     except SyntaxError as exc:
         from .diagnostics import format_syntax_error
 
@@ -301,6 +304,15 @@ def cmd_compile(args) -> None:
                 "secret": args.secret or "externum-drm",
                 "build_id": args.build_id,
             }
+        if not getattr(args, "no_check", False):
+            from .analysis import check_or_raise, preprocess
+
+            processed, _ = preprocess(source)
+            _parser = Parser(Lexer(processed).tokenize())
+            _ast = list(_parser.parse())
+            check_or_raise(
+                _ast, _parser.annotations, _parser.signatures, _parser.traits, _parser.impls, _parser.mutable
+            )
         if args.target == "bytecode":
             # Compile to a self-contained .exbc artifact: magic header +
             # serialized EXBC module. Runnable via `externum run app.exbc`
@@ -396,11 +408,16 @@ def cmd_vm(args) -> None:
     _last_source[0] = source
     vm = None
     try:
-        from .analysis import preprocess
+        from .analysis import check_or_raise, preprocess
 
         processed, _ = preprocess(source)
         tokens = Lexer(processed).tokenize()
-        ast = list(Parser(tokens).parse())
+        parser = Parser(tokens)
+        ast = list(parser.parse())
+        if not getattr(args, "no_check", False):
+            check_or_raise(
+                ast, parser.annotations, parser.signatures, parser.traits, parser.impls, parser.mutable
+            )
         compiler = BytecodeCompiler(ast, module_name=args.file)
         module = compiler.compile()
         vm = VM(argv=getattr(args, "args", []), search_roots=search_roots)

@@ -40,7 +40,7 @@ let KW_LIST = [
 ]
 
 # ── helpers ──────────────────────────────────────────────────────────
-def is_keyword(word):
+def is_keyword(word: Str) -> Bool:
     let i = 0
     while i < len(KW_LIST):
         if word == KW_LIST[i]:
@@ -48,7 +48,7 @@ def is_keyword(word):
         i = i + 1
     return False
 
-def get_line(idx):
+def get_line(idx: Int) -> Any:
     if idx >= 0 and idx < len(buffer):
         return buffer[idx]
     return ""
@@ -67,7 +67,7 @@ def calc_gutter():
     return 6
 
 # ── syntax highlight ─────────────────────────────────────────────────
-def highlight_line(line):
+def highlight_line(line: Str) -> Any:
     let result = []
     let i = 0
     let ln = len(line)
@@ -171,7 +171,7 @@ def render_statusbar():
         term_addstr(row + 1, 0, " : for commands, i to insert, ESC normal", term_attr(10))
 
 # ── render single editor line ────────────────────────────────────────
-def render_editor_line(row, line_idx, cols_available):
+def render_editor_line(row: Int, line_idx: Int, cols_available: Int) -> Any:
     let line = get_line(line_idx)
     let y = editor_top + row - scroll_top
 
@@ -246,7 +246,7 @@ def ensure_visible():
         scroll_top = cursor_row - editor_height + 1
 
 # ── file ops ─────────────────────────────────────────────────────────
-def open_file(path):
+def open_file(path: Str) -> Void:
     filename = path
     buffer = []
     modified = False
@@ -292,7 +292,7 @@ def save_file():
         status_msg = "Error: cannot write to " + filename
 
 # ── insert char ──────────────────────────────────────────────────────
-def insert_char(ch):
+def insert_char(ch: Str) -> Void:
     let line = get_line(cursor_row)
     let before = ""
     let after = ""
@@ -416,7 +416,7 @@ def delete_char_fwd():
         modified = True
 
 # ── execute command ──────────────────────────────────────────────────
-def execute_command(cmd):
+def execute_command(cmd: Str) -> Any:
     if cmd == "q" or cmd == "quit":
         if modified:
             status_msg = "File modified! Use :q!"
@@ -483,7 +483,7 @@ def ensure_buffer():
         cursor_col = 0
 
 # ── main ─────────────────────────────────────────────────────────────
-def main(argv):
+def main(argv: List[Str]) -> Any:
     term_init()
 
     if len(argv) > 0:

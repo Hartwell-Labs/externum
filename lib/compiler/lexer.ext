@@ -1,372 +1,288 @@
-# Externum Compiler — Lexer
-# Written in Externum itself
+# Externum Compiler — Lexer (self-hosted)
+# Written in Externum. Produces Token list with INDENT / DEDENT / NEWLINE.
 
-# ── keywords table ───────────────────────────────────────────────────
-let KEYWORDS = [
-    ["def", "DEF"], ["class", "CLASS"], ["if", "IF"], ["elif", "ELIF"],
-    ["else", "ELSE"], ["while", "WHILE"], ["for", "FOR"], ["return", "RETURN"],
-    ["break", "BREAK"], ["continue", "CONTINUE"], ["pass", "PASS"],
-    ["import", "IMPORT"], ["from", "FROM"], ["as", "AS"],
-    ["yield", "YIELD"], ["try", "TRY"], ["except", "EXCEPT"],
-    ["finally", "FINALLY"], ["raise", "RAISE"], ["assert", "ASSERT"],
-    ["with", "WITH"], ["let", "LET"], ["const", "CONST"],
-    ["struct", "STRUCT"], ["enum", "ENUM"], ["trait", "TRAIT"],
-    ["impl", "IMPL"], ["match", "MATCH"], ["case", "CASE"],
-    ["loop", "LOOP"], ["defer", "DEFER"], ["self", "SELF"],
-    ["and", "AND"], ["or", "OR"], ["not", "NOT"], ["in", "IN"], ["is", "IS"],
-    ["lambda", "LAMBDA"], ["async", "ASYNC"], ["await", "AWAIT"],
-    ["spawn", "SPAWN"], ["chan", "CHAN"], ["send", "SEND"], ["recv", "RECV"],
-    ["alloc", "ALLOC"], ["free", "FREE"], ["mut", "MUT"],
-    ["ref", "REF"], ["deref", "DEREF"], ["unsafe", "UNSAFE"],
-    ["macro", "MACRO"], ["comptime", "COMPTIME"], ["static", "STATIC"],
-    ["pub", "PUB"], ["effect", "EFFECT"], ["region", "REGION"],
-    ["where", "WHERE"], ["open", "OPEN"], ["del", "DEL"],
-    ["True", "TRUE"], ["False", "FALSE"], ["None", "NONE"],
-]
-
-# ── builtins table ───────────────────────────────────────────────────
-let BUILTINS = [
-    "print", "len", "str", "int", "float", "bool", "range", "type",
-    "input", "isinstance", "repr", "id", "hash", "min", "max", "sum",
-    "abs", "round", "sorted", "enumerate", "zip", "reversed",
-    "chr", "ord", "hex", "oct", "bin", "format", "list", "dict",
-    "tuple", "set", "open", "Ok", "Err", "Some", "Result", "Option",
-    "panic", "dbg", "trace", "assert_eq", "unreachable",
-    "alloc", "free", "addr", "sizeof", "spawn", "chan", "send", "recv",
-]
-
-# ── lexer state ──────────────────────────────────────────────────────
 struct LexerState:
     source
     pos
     line
-    col
     tokens
-    indent_stack
-    pending_dedents
+    indents
+    at_line_start
+    bracket
 
 def lexer_new(source):
-    return LexerState(source, 0, 1, 0, [], [0], 0)
+    return LexerState(source, 0, 1, [], [0], True, 0)
 
-# ── helpers ──────────────────────────────────────────────────────────
-def peek(state):
-    if state.pos < len(state.source):
-        return state.source[state.pos]
-    return "\0"
-
-def peek2(state):
-    if state.pos + 1 < len(state.source):
-        return state.source[state.pos + 1]
-    return "\0"
-
-def advance(state):
-    ch = state.source[state.pos]
-    state.pos = state.pos + 1
-    if ch == "\n":
-        state.line = state.line + 1
-        state.col = 0
-    else:
-        state.col = state.col + 1
-    return ch
-
-def emit(state, type, value):
-    state.tokens = state.tokens + [Token(type, value, state.line, state.col)]
-
-def is_digit(ch):
-    return ch >= "0" and ch <= "9"
-
-def is_alpha(ch):
-    return (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or ch == "_"
-
-def is_alnum(ch):
-    return is_alpha(ch) or is_digit(ch)
-
-# ── keyword lookup ───────────────────────────────────────────────────
-def lookup_keyword(name):
-    let i = 0
-    while i < len(KEYWORDS):
-        if name == KEYWORDS[i][0]:
-            return KEYWORDS[i][1]
-        i = i + 1
+def lx_peek(lx):
+    if lx.pos < len(lx.source):
+        return lx.source[lx.pos]
     return ""
 
-def is_builtin(name):
-    let i = 0
-    while i < len(BUILTINS):
-        if name == BUILTINS[i]:
-            return True
-        i = i + 1
-    return False
+def lx_peek2(lx):
+    if lx.pos + 1 < len(lx.source):
+        return lx.source[lx.pos + 1]
+    return ""
 
-# ── skip spaces (not newlines) ──────────────────────────────────────
-def skip_spaces(state):
-    while state.pos < len(state.source):
-        let ch = peek(state)
-        if ch == " " or ch == "\t" or ch == "\r":
-            advance(state)
-        elif ch == "#":
-            # line comment
-            while state.pos < len(state.source) and peek(state) != "\n":
-                advance(state)
-        else:
-            break
+def lx_peek3(lx):
+    if lx.pos + 2 < len(lx.source):
+        return lx.source[lx.pos + 2]
+    return ""
 
-# ── read string literal ──────────────────────────────────────────────
-def read_string(state, quote):
-    let start = state.pos
-    let line = state.line
-    let col = state.col
-    advance(state)  # skip opening quote
-    let value = ""
-    while state.pos < len(state.source):
-        let ch = peek(state)
+def lx_emit(lx, kind, val):
+    lx.tokens = lx.tokens + [Token(kind, val, lx.line)]
+
+def lx_is_digit(ch):
+    return ch >= "0" and ch <= "9"
+
+def lx_is_alpha(ch):
+    return (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or ch == "_"
+
+def lx_is_alnum(ch):
+    return lx_is_alpha(ch) or lx_is_digit(ch)
+
+def lx_read_string(lx, quote):
+    lx.pos = lx.pos + 1
+    let out = ""
+    while lx.pos < len(lx.source):
+        let ch = lx_peek(lx)
+        if ch == quote:
+            lx.pos = lx.pos + 1
+            return out
         if ch == "\\":
-            advance(state)
-            let esc = advance(state)
+            lx.pos = lx.pos + 1
+            let esc = lx_peek(lx)
             if esc == "n":
-                value = value + "\n"
+                out = out + "\n"
             elif esc == "t":
-                value = value + "\t"
-            elif esc == "\\":
-                value = value + "\\"
-            elif esc == quote:
-                value = value + quote
+                out = out + "\t"
             else:
-                value = value + esc
-        elif ch == quote:
-            advance(state)
-            return Token("STRING", quote + value + quote, line, col)
-        elif ch == "\n":
-            break
+                out = out + esc
+            lx.pos = lx.pos + 1
         else:
-            value = value + advance(state)
-    return Token("STRING", quote + value + quote, line, col)
+            out = out + ch
+            lx.pos = lx.pos + 1
+    return out
 
-# ── read char literal ────────────────────────────────────────────────
-def read_char(state):
-    let line = state.line
-    let col = state.col
-    advance(state)  # skip '
-    let ch = advance(state)
-    if ch == "\\":
-        let esc = advance(state)
-        advance(state)  # skip closing '
-        if esc == "n":
-            return Token("CHAR", "'\\n'", line, col)
-        elif esc == "t":
-            return Token("CHAR", "'\\t'", line, col)
-        elif esc == "\\":
-            return Token("CHAR", "'\\\\'", line, col)
-        else:
-            return Token("CHAR", "'" + esc + "'", line, col)
-    advance(state)  # skip closing '
-    return Token("CHAR", "'" + ch + "'", line, col)
+def lx_read_number(lx):
+    let out = ""
+    if lx_peek(lx) == "0" and (lx_peek2(lx) == "x" or lx_peek2(lx) == "b" or lx_peek2(lx) == "o"):
+        out = out + lx_peek(lx)
+        lx.pos = lx.pos + 1
+        out = out + lx_peek(lx)
+        lx.pos = lx.pos + 1
+        while lx.pos < len(lx.source) and lx_is_alnum(lx_peek(lx)):
+            out = out + lx_peek(lx)
+            lx.pos = lx.pos + 1
+        return out
+    while lx.pos < len(lx.source) and (lx_is_digit(lx_peek(lx)) or lx_peek(lx) == "." or lx_peek(lx) == "_"):
+        out = out + lx_peek(lx)
+        lx.pos = lx.pos + 1
+    return out
 
-# ── read number ──────────────────────────────────────────────────────
-def read_number(state):
-    let line = state.line
-    let col = state.col
-    let value = ""
-
-    # hex
-    if peek(state) == "0" and peek2(state) == "x":
-        value = value + advance(state)
-        value = value + advance(state)
-        while state.pos < len(state.source) and is_alnum(peek(state)):
-            value = value + advance(state)
-        return Token("HEX_NUMBER", value, line, col)
-
-    # binary
-    if peek(state) == "0" and peek2(state) == "b":
-        value = value + advance(state)
-        value = value + advance(state)
-        while state.pos < len(state.source) and (peek(state) == "0" or peek(state) == "1"):
-            value = value + advance(state)
-        return Token("BINARY_NUMBER", value, line, col)
-
-    # octal
-    if peek(state) == "0" and peek2(state) == "o":
-        value = value + advance(state)
-        value = value + advance(state)
-        while state.pos < len(state.source) and peek(state) >= "0" and peek(state) <= "7":
-            value = value + advance(state)
-        return Token("OCTAL_NUMBER", value, line, col)
-
-    # decimal
-    while state.pos < len(state.source) and is_digit(peek(state)):
-        value = value + advance(state)
-
-    # float
-    if peek(state) == "." and is_digit(peek2(state)):
-        value = value + advance(state)
-        while state.pos < len(state.source) and is_digit(peek(state)):
-            value = value + advance(state)
-
-    # scientific notation
-    if peek(state) == "e" or peek(state) == "E":
-        value = value + advance(state)
-        if peek(state) == "+" or peek(state) == "-":
-            value = value + advance(state)
-        while state.pos < len(state.source) and is_digit(peek(state)):
-            value = value + advance(state)
-
-    return Token("NUMBER", value, line, col)
-
-# ── read identifier / keyword ────────────────────────────────────────
-def read_identifier(state):
-    let line = state.line
-    let col = state.col
-    let value = ""
-    while state.pos < len(state.source) and is_alnum(peek(state)):
-        value = value + advance(state)
-
-    let kw = lookup_keyword(value)
-    if kw != "":
-        return Token(kw, value, line, col)
-
-    if is_builtin(value):
-        return Token("BUILTIN", value, line, col)
-
-    return Token("IDENTIFIER", value, line, col)
-
-# ── handle indent/dedent ────────────────────────────────────────────
-def handle_newline(state):
-    let line = state.line
-    let col = state.col
-    advance(state)  # skip \n
-    skip_spaces(state)
-
-    # blank line or comment-only line
-    if peek(state) == "\n" or peek(state) == "#" or peek(state) == "\0":
-        return
-
-    # count indentation
-    let indent = 0
-    let saved_pos = state.pos
-    while state.pos < len(state.source):
-        let ch = peek(state)
-        if ch == " ":
-            indent = indent + 1
-            advance(state)
-        elif ch == "\t":
-            indent = indent + 4
-            advance(state)
-        else:
-            break
-
-    let current = state.indent_stack[len(state.indent_stack) - 1]
-
-    if indent > current:
-        state.indent_stack = state.indent_stack + [indent]
-        emit(state, "INDENT", indent)
-    elif indent < current:
-        while len(state.indent_stack) > 1 and state.indent_stack[len(state.indent_stack) - 1] > indent:
-            state.indent_stack = state.indent_stack[0:len(state.indent_stack) - 1]
-            emit(state, "DEDENT", 0)
-    else:
-        emit(state, "NEWLINE", "\n")
-
-# ── main tokenize function ──────────────────────────────────────────
-def tokenize(source):
-    let state = lexer_new(source)
-
-    while state.pos < len(state.source):
-        let ch = peek(state)
-
-        # newline
+def lx_read_triple(lx, quote):
+    lx.pos = lx.pos + 3
+    let out = ""
+    while lx.pos < len(lx.source):
+        if lx_peek(lx) == quote and lx.pos + 2 < len(lx.source) and lx.source[lx.pos + 1] == quote and lx.source[lx.pos + 2] == quote:
+            lx.pos = lx.pos + 3
+            return out
+        let ch = lx_peek(lx)
         if ch == "\n":
-            handle_newline(state)
-        # spaces
-        elif ch == " " or ch == "\t" or ch == "\r":
-            advance(state)
-        # comment
-        elif ch == "#":
-            while state.pos < len(state.source) and peek(state) != "\n":
-                advance(state)
-        # string
-        elif ch == '"' or ch == "'":
-            let tok = read_string(state, ch)
-            emit(state, tok.type, tok.value)
-        # char literal
-        elif ch == "'" and peek2(state) != "'":
-            let tok = read_char(state)
-            emit(state, tok.type, tok.value)
-        # number
-        elif is_digit(ch):
-            let tok = read_number(state)
-            emit(state, tok.type, tok.value)
-        # identifier / keyword
-        elif is_alpha(ch):
-            let tok = read_identifier(state)
-            emit(state, tok.type, tok.value)
-        # operators and delimiters
+            lx.line = lx.line + 1
+        out = out + ch
+        lx.pos = lx.pos + 1
+    return out
+
+def lx_read_fstring(lx, quote):
+    # pos is at the quote; keep interpolation braces verbatim
+    lx.pos = lx.pos + 1
+    let out = ""
+    while lx.pos < len(lx.source):
+        let ch = lx_peek(lx)
+        if ch == quote:
+            lx.pos = lx.pos + 1
+            return out
+        if ch == "\\":
+            out = out + ch
+            lx.pos = lx.pos + 1
+            if lx.pos < len(lx.source):
+                out = out + lx_peek(lx)
+                lx.pos = lx.pos + 1
+            continue
+        if ch == "\n":
+            lx.line = lx.line + 1
+        out = out + ch
+        lx.pos = lx.pos + 1
+    return out
+
+def lx_read_ident(lx):
+    let out = ""
+    while lx.pos < len(lx.source) and lx_is_alnum(lx_peek(lx)):
+        out = out + lx_peek(lx)
+        lx.pos = lx.pos + 1
+    return out
+
+def lx_sync_newline(lx):
+    # advance to the end of the current line, then emit NEWLINE
+    while lx.pos < len(lx.source) and lx_peek(lx) != "\n":
+        lx.pos = lx.pos + 1
+    if lx.pos < len(lx.source) and lx_peek(lx) == "\n":
+        lx.pos = lx.pos + 1
+        lx.line = lx.line + 1
+    lx_emit(lx, "NEWLINE", "\n")
+    lx.at_line_start = True
+
+def lx_read_inline_bash(lx):
+    # `cmd` inline bash: capture until closing backtick or end of line
+    lx.pos = lx.pos + 1
+    let out = ""
+    while lx.pos < len(lx.source) and lx_peek(lx) != "`" and lx_peek(lx) != "\n":
+        out = out + lx_peek(lx)
+        lx.pos = lx.pos + 1
+    if lx.pos < len(lx.source) and lx_peek(lx) == "`":
+        lx.pos = lx.pos + 1
+    return out
+
+def lx_read_percent_block(lx):
+    # %% ... %% multiline bash block: capture lines until closing %%
+    lx.pos = lx.pos + 2
+    let out = ""
+    while lx.pos < len(lx.source):
+        if lx_peek(lx) == "\n":
+            lx.pos = lx.pos + 1
+            lx.line = lx.line + 1
+            if lx.pos + 1 < len(lx.source) and lx_peek(lx) == "%" and lx_peek2(lx) == "%":
+                lx.pos = lx.pos + 2
+                while lx.pos < len(lx.source) and lx_peek(lx) != "\n":
+                    lx.pos = lx.pos + 1
+                if lx.pos < len(lx.source) and lx_peek(lx) == "\n":
+                    lx.pos = lx.pos + 1
+                    lx.line = lx.line + 1
+                return out
+            out = out + "\n"
         else:
-            let line = state.line
-            let col = state.col
+            out = out + lx_peek(lx)
+            lx.pos = lx.pos + 1
+    return out
 
-            # two-char operators
-            if state.pos + 1 < len(state.source):
-                let two = ch + peek2(state)
-                if two == "**":
-                    emit(state, "**", "**"); advance(state); advance(state)
-                elif two == "//":
-                    emit(state, "//", "//"); advance(state); advance(state)
-                elif two == "==":
-                    emit(state, "==", "=="); advance(state); advance(state)
-                elif two == "!=":
-                    emit(state, "!=", "!="); advance(state); advance(state)
-                elif two == "<=":
-                    emit(state, "<=", "<="); advance(state); advance(state)
-                elif two == ">=":
-                    emit(state, ">=", ">="); advance(state); advance(state)
-                elif two == "+=":
-                    emit(state, "+=", "+="); advance(state); advance(state)
-                elif two == "-=":
-                    emit(state, "-=", "-="); advance(state); advance(state)
-                elif two == "*=":
-                    emit(state, "*=", "*="); advance(state); advance(state)
-                elif two == "/=":
-                    emit(state, "/=", "/="); advance(state); advance(state)
-                elif two == "%=":
-                    emit(state, "%=", "%="); advance(state); advance(state)
-                elif two == "&=":
-                    emit(state, "&=", "&="); advance(state); advance(state)
-                elif two == "|=":
-                    emit(state, "|=", "|="); advance(state); advance(state)
-                elif two == "^=":
-                    emit(state, "^=", "^="); advance(state); advance(state)
-                elif two == "<<":
-                    emit(state, "<<", "<<"); advance(state); advance(state)
-                elif two == ">>":
-                    emit(state, ">>", ">>"); advance(state); advance(state)
-                elif two == "<<=":
-                    emit(state, "<<=", "<<="); advance(state); advance(state)
-                elif two == ">>=":
-                    emit(state, ">>=", ">>="); advance(state); advance(state)
-                elif two == "..":
-                    emit(state, "..", ".."); advance(state); advance(state)
-                elif two == "::":
-                    emit(state, "::", "::"); advance(state); advance(state)
-                elif two == "->":
-                    emit(state, "->", "->"); advance(state); advance(state)
-                elif two == "=>":
-                    emit(state, "=>", "=>"); advance(state); advance(state)
-                elif two == "|>":
-                    emit(state, "|>", "|>"); advance(state); advance(state)
-                elif two == "//":
-                    emit(state, "//", "//"); advance(state); advance(state)
+def tokenize(source):
+    let lx = lexer_new(source)
+    while lx.pos < len(lx.source):
+        if lx.at_line_start:
+            let indent = 0
+            while lx.pos < len(lx.source) and (lx_peek(lx) == " " or lx_peek(lx) == "\t"):
+                if lx_peek(lx) == "\t":
+                    indent = indent + 4
                 else:
-                    # single-char
-                    advance(state)
-                    emit(state, ch, ch)
+                    indent = indent + 1
+                lx.pos = lx.pos + 1
+            let ch0 = lx_peek(lx)
+            if ch0 == "":
+                lx.at_line_start = False
+            elif ch0 == "\r":
+                lx.pos = lx.pos + 1
+            elif ch0 == "\n":
+                lx.pos = lx.pos + 1
+                lx.line = lx.line + 1
+            elif lx.bracket > 0:
+                # inside brackets: newlines are whitespace; no indentation tracking
+                lx.at_line_start = False
+            elif ch0 == "#":
+                lx_sync_newline(lx)
+            elif ch0 == "%" and lx.pos + 1 < len(lx.source) and lx.source[lx.pos + 1] == "%":
+                let block = lx_read_percent_block(lx)
+                lx_emit(lx, "BASH", block)
+                lx_emit(lx, "NEWLINE", "\n")
+                lx.at_line_start = True
             else:
-                advance(state)
-                emit(state, ch, ch)
+                let top = lx.indents[len(lx.indents) - 1]
+                if indent > top:
+                    lx.indents = lx.indents + [indent]
+                    lx_emit(lx, "INDENT", indent)
+                elif indent < top:
+                    while len(lx.indents) > 1 and lx.indents[len(lx.indents) - 1] > indent:
+                        lx.indents = lx.indents[0:len(lx.indents) - 1]
+                        lx_emit(lx, "DEDENT", indent)
+                lx.at_line_start = False
+            continue
 
-    # final dedents
-    while len(state.indent_stack) > 1:
-        state.indent_stack = state.indent_stack[0:len(state.indent_stack) - 1]
-        emit(state, "DEDENT", 0)
+        let ch = lx_peek(lx)
+        if ch == "\r":
+            lx.pos = lx.pos + 1
+        elif ch == " " or ch == "\t":
+            lx.pos = lx.pos + 1
+        elif ch == "#":
+            while lx.pos < len(lx.source) and lx_peek(lx) != "\n":
+                lx.pos = lx.pos + 1
+        elif ch == "\n":
+            lx.pos = lx.pos + 1
+            lx.line = lx.line + 1
+            if lx.bracket > 0:
+                continue
+            lx_emit(lx, "NEWLINE", "\n")
+            lx.at_line_start = True
+        elif ch == '"' or ch == "'":
+            if lx.pos + 2 < len(lx.source) and lx.source[lx.pos + 1] == ch and lx.source[lx.pos + 2] == ch:
+                let text3 = lx_read_triple(lx, ch)
+                lx_emit(lx, "STR", text3)
+            else:
+                let text = lx_read_string(lx, ch)
+                lx_emit(lx, "STR", text)
+        elif (ch == "f" or ch == "F") and (lx_peek2(lx) == '"' or lx_peek2(lx) == "'"):
+            lx.pos = lx.pos + 1
+            let q = lx_peek(lx)
+            if lx.pos + 2 < len(lx.source) and lx.source[lx.pos + 1] == q and lx.source[lx.pos + 2] == q:
+                lx.line = lx.line + 1
+                let f3 = lx_read_triple(lx, q)
+                lx_emit(lx, "FSTR", f3)
+            else:
+                let fbody = lx_read_fstring(lx, q)
+                lx_emit(lx, "FSTR", fbody)
+        elif ch == "$" and (lx_peek2(lx) == '"' or lx_peek2(lx) == "'"):
+            lx.pos = lx.pos + 1
+            let q2 = lx_peek(lx)
+            let dbody = lx_read_fstring(lx, q2)
+            lx_emit(lx, "FSTR", dbody)
+        elif ch == "`":
+            let inline = lx_read_inline_bash(lx)
+            lx_emit(lx, "BASH", inline)
+        elif ch == "%":
+            let block = lx_read_percent_block(lx)
+            lx_emit(lx, "BASH", block)
+            lx_emit(lx, "NEWLINE", "\n")
+            lx.at_line_start = True
+        elif lx_is_digit(ch):
+            let num = lx_read_number(lx)
+            lx_emit(lx, "INT", num)
+        elif lx_is_alpha(ch):
+            let name = lx_read_ident(lx)
+            lx_emit(lx, "IDENT", name)
+        else:
+            let two = ch + lx_peek2(lx)
+            let three = two + lx_peek3(lx)
+            if three == "<<=" or three == ">>=" or three == "//=" or three == "**=" or three == "..=":
+                lx.pos = lx.pos + 3
+                lx_emit(lx, "OP", three)
+            elif two == "==" or two == "!=" or two == "<=" or two == ">=" or two == "//" or two == "**" or two == "->" or two == "+=" or two == "-=" or two == "*=" or two == "/=" or two == "%=" or two == "<<" or two == ">>" or two == "&=" or two == "|=" or two == "^=" or two == ":=" or two == "|>" or two == "::" or two == "=>" or two == "?." or two == "??" or two == "..":
+                lx.pos = lx.pos + 2
+                lx_emit(lx, "OP", two)
+            elif ch == "≈" or ch == "≠" or ch == "←":
+                lx.pos = lx.pos + 1
+                lx_emit(lx, "OP", ch)
+            elif ch == ";":
+                lx.pos = lx.pos + 1
+                lx_emit(lx, "NEWLINE", "\n")
+            else:
+                lx.pos = lx.pos + 1
+                if ch == "(" or ch == "[" or ch == "{":
+                    lx.bracket = lx.bracket + 1
+                elif ch == ")" or ch == "]" or ch == "}":
+                    if lx.bracket > 0:
+                        lx.bracket = lx.bracket - 1
+                lx_emit(lx, "OP", ch)
 
-    emit(state, "EOF", "")
-    return state.tokens
+    while len(lx.indents) > 1:
+        lx.indents = lx.indents[0:len(lx.indents) - 1]
+        lx_emit(lx, "DEDENT", 0)
+    lx_emit(lx, "EOF", "")
+    return lx.tokens

@@ -169,7 +169,7 @@ EXT_ERR_06: Unexpected token '{token}' at line {line}, column {col}
 **Explanation:** The parser encountered a token that cannot appear at this position in the grammar.
 
 **Mitigation:**
-1. Review the grammar: https://github.com/BartoszOsiej/externum/blob/main/docs/grammar.md
+1. Review the grammar: https://github.com/Hartwell-Labs/externum/blob/main/docs/grammar.md
 2. Common mistake: using `=` instead of `==` in conditions
 3. Common mistake: missing `fn` keyword before function definition
 
@@ -363,7 +363,7 @@ Error: EXT_ERR_14: Unsupported construct for Bash target at line 15: 'closure'
 **Mitigation:**
 1. Closures are not supported in Bash target — use named functions instead
 2. Hash maps are not supported — use parallel arrays (key array + value array)
-3. See https://github.com/BartoszOsiej/externum/blob/main/docs/bash-compat.md
+3. See https://github.com/Hartwell-Labs/externum/blob/main/docs/bash-compat.md
 4. If you must use closures, target Python or Native instead
 
 ---
@@ -538,7 +538,7 @@ EXT_ERR_22: Segmentation fault at line {line}
 **Explanation:** The native binary accessed invalid memory. This is a compiler bug — the generated C code has a memory safety issue.
 
 **Mitigation:**
-1. Report this as a bug: https://github.com/BartoszOsiej/externum/issues
+1. Report this as a bug: https://github.com/Hartwell-Labs/externum/issues
 2. Include the source code and generated C code
 3. Use Python target as a workaround: `externum compile --target python input.ext`
 
@@ -560,7 +560,7 @@ EXT_ERR_23: Internal compiler error at {file}:{line}: {message}
 **Explanation:** The compiler hit an unreachable code path. This is a compiler bug.
 
 **Mitigation:**
-1. Report this as a bug: https://github.com/BartoszOsiej/externum/issues
+1. Report this as a bug: https://github.com/Hartwell-Labs/externum/issues
 2. Include the source code and full error output
 3. Try simplifying the source code to find the trigger
 
@@ -690,7 +690,7 @@ EXT_ERR_29: Feature '{feature}' is not yet implemented
 **Mitigation:**
 1. Check the language specification for status of the feature
 2. Rewrite the code to use supported constructs
-3. Track implementation status: https://github.com/BartoszOsiej/externum/issues
+3. Track implementation status: https://github.com/Hartwell-Labs/externum/issues
 
 ---
 

@@ -1,23 +1,37 @@
 # lib/fs.ext — filesystem helpers written in Externum (strict language)
 # Usage:  import fs  →  fs.read_file("data.txt")
+#
+# Errors are reported with a safe default instead of crashing the caller:
+# `read_file` returns "" when the file cannot be read, `list_dir` returns []
+# when the directory does not exist. `write_file` / `append_file` are no-ops
+# on failure (use Python `open` directly when you need the exception).
 
 def read_file(path: Str) -> Str:
-    f: Any = open(path, "r")
-    content: Str = f.read()
-    f.close()
-    return content
+    try:
+        f: Any = open(path, "r", encoding="utf-8")
+        content: Str = f.read()
+        f.close()
+        return content
+    except:
+        return ""
 
 
 def write_file(path: Str, content: Str) -> Void:
-    f: Any = open(path, "w")
-    f.write(content)
-    f.close()
+    try:
+        f: Any = open(path, "w", encoding="utf-8")
+        f.write(content)
+        f.close()
+    except:
+        pass
 
 
 def append_file(path: Str, content: Str) -> Void:
-    f: Any = open(path, "a")
-    f.write(content)
-    f.close()
+    try:
+        f: Any = open(path, "a", encoding="utf-8")
+        f.write(content)
+        f.close()
+    except:
+        pass
 
 
 def file_exists(path: Str) -> Bool:
@@ -30,4 +44,8 @@ def file_exists(path: Str) -> Bool:
 
 
 def list_dir(path: Str = ".") -> List[Str]:
-    return __import__("os").listdir(path)
+    try:
+        import os
+        return os.listdir(path)
+    except:
+        return []

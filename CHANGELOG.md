@@ -53,7 +53,68 @@ artifact; all three now print identical output. The codename stays "Titan".
   module function table.
 - 7 new regressions in `tests/test_v441_tour.py` (459 total).
 
-## [Unreleased]
+## [4.5.0] - 2026-12-20
+
+Core-language fixes across the lexer, parser, Python backend and VM, plus the
+generic-type work below.
+
+### Fixed
+- **Newlines inside brackets** — a newline inside `(...)`, `[...]` or `{...}`
+  is whitespace again, so multi-line expressions and calls parse.
+- **Numeric underscores** — `1_000`, `0xF_F`, `0b1010_1010`, `0o1_7` lex as
+  one number.
+- **Unary precedence** — `-7 // 2` is `(-7) // 2` (`-4`) and `-2 ** 2` is
+  `-4` on both backends.
+- **Tuple expressions** — `return 1, 2`, `a = 1, 2` and `(1,)` work on both
+  backends; chained assignment `a = b = 5` is supported.
+- **Unpacking** — typed targets (`a: Int, b: Int = 1, 2`), nested targets
+  (`a, (b, c) = ...`) and star targets (`a, *b, c = xs`) work.
+- **Star literals** — `{**d, 'b': 2}`, `(*xs, 3)` and `[*xs]` parse and run.
+- **`raise ... from`** — the exception cause is preserved.
+- **Macros** — `macro NAME(x) = expr` and zero-argument macros expand; the
+  `{ ... }` form still works.
+- **Structs** — default field values and methods work on both backends.
+- **Trait defaults** — default method bodies are inherited by `impl` blocks
+  on both backends.
+- **Python backend** — `struct` methods/defaults and trait default methods
+  no longer produce broken code.
+- **VM dict methods** — `d.get`, `d.items`, `d.keys`, `d.values`, `d.update`,
+  `d.pop` and `d.setdefault` resolve as attributes instead of failing with a
+  `KeyError`.
+- **VM `with` statement** — calls `__enter__` / `__exit__` instead of a
+  non-existent `close`.
+- **VM short-circuit** — `and` / `or` no longer evaluate the right side when
+  the left side decides the result.
+- **VM chained calls** — `mk(10)(5)`, `A().f().g()`, `d['f'](2)` and
+  `(lambda x: x)(1)` compile the callee as an expression.
+- **VM class attributes** — `class A: v = 10` stores `A.v`.
+- **VM dunder methods** — `__str__`, `__repr__`, `__len__`, `__eq__`,
+  `__hash__`, `__bool__`, `__getitem__`, `__setitem__`, `__delitem__`,
+  `__iter__`, `__contains__`, `__call__`, arithmetic/comparison dunders and
+  `__getattr__` are dispatched to Externum methods.
+- **VM builtins** — `type(x).__name__` works, `tuple([1, 2])` returns
+  `(1, 2)`, and `any`, `all`, `map`, `filter`, `divmod`, `pow`, `iter` are
+  available.
+- **VM imports** — `import X as Y` is supported.
+- **VM assignment** — slice assignment (`xs[1:3] = ...`), nested index
+  assignment (`d['a']['b'] = 1`, `m[0][1] = 5`) and nested/star unpacking
+  work.
+- **VM closures and `nonlocal`** — closures capture the live enclosing
+  scope, so later updates to outer variables are visible and `nonlocal`
+  writes persist through nested closures.
+- **`@property`** — getter and setter decorators work on classes on both
+  backends (`a.x` calls the getter, `a.x = v` calls the setter).
+- **Enum named payload fields** — `enum Shape: Rect(w: Int, h: Int)` exposes
+  `s.w` / `s.h`; a single unnamed payload also exposes the lowercase variant
+  name (`S.R(3).r`). Positional and keyword construction work.
+- **VM `with` on exceptions** — `__exit__` runs when the body raises, gets
+  `(type, value, None)`, a truthy return suppresses the exception, and
+  multiple managers exit in reverse order on both normal and error paths.
+- **Self-hosted compiler** — handles macros through the shared preprocess
+  pass, inline backtick and `%%` bash blocks, and compiles `examples/hello.ext`
+  natively (`self-hosted` instead of `bootstrap-fallback`).
+- 7 new regression tests in `tests/test_v451_fixes.py` and 1 self-hosted
+  test in `tests/test_v450_checker.py` (531 total).
 
 Generic type arguments become usable end to end, and the three defects behind
 them are fixed.

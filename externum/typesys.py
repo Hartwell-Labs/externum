@@ -84,6 +84,50 @@ _BUILTIN_RETURNS = {
     "bin": "Str",
     "isinstance": "Bool",
     "hash": "Int",
+    "term_init": "Void",
+    "term_cleanup": "Void",
+    "term_clear": "Void",
+    "term_refresh": "Void",
+    "term_size": "Any",
+    "term_move": "Void",
+    "term_write": "Void",
+    "term_color": "Void",
+    "term_getkey": "Int",
+    "term_addstr": "Void",
+    "term_border": "Void",
+    "term_hline": "Void",
+    "term_vline": "Void",
+    "term_getstr": "Any",
+    "term_attr": "Int",
+}
+
+# Runtime globals injected by the VM (curses key codes and colours).
+_RUNTIME_GLOBALS = {
+    "argv",
+    "KEY_ENTER",
+    "KEY_BACKSPACE",
+    "KEY_ESCAPE",
+    "KEY_UP",
+    "KEY_DOWN",
+    "KEY_LEFT",
+    "KEY_RIGHT",
+    "KEY_HOME",
+    "KEY_END",
+    "KEY_PGUP",
+    "KEY_PGDOWN",
+    "KEY_DELETE",
+    "KEY_TAB",
+    "COLOR_BLACK",
+    "COLOR_RED",
+    "COLOR_GREEN",
+    "COLOR_YELLOW",
+    "COLOR_BLUE",
+    "COLOR_MAGENTA",
+    "COLOR_CYAN",
+    "COLOR_WHITE",
+    "A_BOLD",
+    "A_UNDERLINE",
+    "A_REVERSE",
 }
 
 # Copy types are cheap to duplicate; moving them would be noise. Everything
@@ -246,11 +290,24 @@ class TypeChecker:
         self._in_unsafe = 0
         self._scope: list[set[str]] = [set()]
         self._current_ret: str | None = None
+        # Class/struct/enum names are types, not variables: they may appear as
+        # values in `isinstance(x, Animal)` without being declared.
+        self.type_names: set[str] = self._collect_type_names(ast)
         self._check_traits()
         self._check_impls()
         self._check_nodes(self.ast)
 
     # ------------------------------------------------------------------ helpers
+    @staticmethod
+    def _collect_type_names(nodes) -> set[str]:
+        names: set[str] = set()
+        for node in nodes:
+            if getattr(node, "type", None) in ("CLASS", "STRUCT", "ENUM") and node.value:
+                names.add(str(node.value))
+            for child in getattr(node, "children", []) or []:
+                names |= TypeChecker._collect_type_names([child])
+        return names
+
     def _err(self, msg: str, line: int = 0):
         self.errors.append(f"[externum:{line}] {msg}")
 
@@ -284,6 +341,8 @@ class TypeChecker:
             and name not in self.globals
             and name not in ("True", "False", "None", "self")
             and name not in self.signatures
+            and name not in self.type_names
+            and name not in _RUNTIME_GLOBALS
         ):
             self._err(f"undeclared variable `{name}` — declare it with a type first", line)
             return None
@@ -313,7 +372,11 @@ class TypeChecker:
         """Validate enum definition — variant types must be known."""
         for child in node.children:
             if child.type == "VARIANT" and child.children:
-                data_type = child.children[0].value if child.children[0].type == "TYPE" else None
+                first = child.children[0]
+                if first.type == "VARIANT_FIELD" and first.children:
+                    data_type = first.children[0].value
+                else:
+                    data_type = first.value if first.type == "TYPE" else None
                 if data_type and data_type not in _KNOWN_BASE | {"List", "Dict", "Optional", "Ptr"}:
                     pass  # Allow user-defined types
 
@@ -538,8 +601,16 @@ class TypeChecker:
         params_node = node.children[0] if node.children else None
         if params_node is not None:
             for pn in params_node.children or []:
-                ptype = pn.children[0].value if pn.children and pn.children[0].value else None
-                ptypes[pn.value] = ptype or None
+                pt = pn.children[0].value if pn.children and pn.children[0].value else None
+                raw = str(pn.value).strip()
+                # Variadic params carry their annotation in the name:
+                # `*args: Any`, `**kwargs: Any`.
+                if ":" in raw:
+                    raw_name, _, raw_ann = raw.partition(":")
+                    raw = raw_name.strip()
+                    if not pt and raw_ann.strip():
+                        pt = raw_ann.strip()
+                ptypes[raw] = pt or None
         if sig:
             # fill any names the node didn't carry from the signature
             for pname, ptype in sig["params"]:
@@ -566,7 +637,11 @@ class TypeChecker:
             for part in node.value.split(","):
                 part = part.strip()
                 if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", part):
-                    self._assign_target(part, None, node.children[0] if node.children else None, 0)
+                    if part not in self.symbols and part not in self.annotations:
+                        # tuple unpacking is a binding form: declare the names
+                        self._declare(part, "Any", 0, mutable=True)
+                    else:
+                        self._assign_target(part, None, node.children[0] if node.children else None, 0)
             return
         if not node.children:
             return
@@ -672,6 +747,14 @@ class TypeChecker:
                 if name in _NON_VARS:
                     continue
                 self._lookup(name, 0)
+        elif t == "BINOP":
+            # walrus inside an operator expression: `(n := 7) > 5`
+            for m in re.finditer(r"(?<![A-Za-z0-9_:=])([A-Za-z_][A-Za-z0-9_]*)\s*:=", str(node.value)):
+                name = m.group(1)
+                if name not in self.symbols:
+                    self._declare(name, "Any", 0, mutable=True)
+            for child in node.children:
+                self._check_expr(child)
         elif t in ("EXPRESSION", "LIST", "DICT", "SET", "TUPLE"):
             self._check_container(node)
         elif t == "LAMBDA":
@@ -691,6 +774,11 @@ class TypeChecker:
         """Check a string-rendered literal/expression node, honouring
         comprehension bindings (`for x in ...`) and lambda params."""
         s = str(node.value)
+        # walrus bindings inside expressions: `(n := 7)`
+        for m in re.finditer(r"(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*)\s*:=", s):
+            name = m.group(1)
+            if name not in self.symbols:
+                self._declare(name, "Any", 0, mutable=True)
         # strip string literals so their words are never read as variables
         s = re.sub(r'""".*?"""', "", s, flags=re.DOTALL)
         s = re.sub(r"'''.*?'''", "", s, flags=re.DOTALL)
@@ -945,7 +1033,8 @@ class TypeChecker:
         """Can a value of `value_type` be stored in `declared`? Strict:
         no implicit widening, no implicit conversions."""
         vbase, dbase = _base_of(value_type), _base_of(declared)
-        if dbase == "Any":
+        if dbase == "Any" or vbase == "Any":
+            # Any is dynamic: it may hold (and be stored in) any type.
             return True
         if dbase == "Optional":
             return vbase in ("Any", "Optional", "None")

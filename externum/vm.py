@@ -108,6 +108,7 @@ from .bytecode import (
     SET_ADD,
     SET_ATTR,
     SET_INDEX,
+    SET_SLICE,
     SLICE,
     STORE_DEREF,
     STORE_GLOBAL,
@@ -128,12 +129,144 @@ from .bytecode import (
 # ── objects ──────────────────────────────────────────────────────────
 
 
+class _TypeName(str):
+    """`type(x)` result: a string that also exposes `.__name__`."""
+
+    @property
+    def __name__(self):
+        return str(self)
+
+
 class ExternumObject:
     """Base class for Externum heap objects."""
 
 
+class _Env:
+    """Lexical scope chain for VM frames.
+
+    Writes go to this frame's own locals.  Reads fall through to the parent
+    scope (the enclosing function's live locals dict), which lets closures
+    see later updates to outer variables and lets `nonlocal` write back.
+    """
+
+    __slots__ = ("own", "parent")
+
+    def __init__(self, own: dict = None, parent=None):
+        self.own = own if own is not None else {}
+        self.parent = parent
+
+    def __contains__(self, name):
+        if name in self.own:
+            return True
+        p = self.parent
+        if p is None:
+            return False
+        return name in p
+
+    def __getitem__(self, name):
+        if name in self.own:
+            return self.own[name]
+        p = self.parent
+        if p is not None and name in p:
+            return p[name]
+        raise KeyError(name)
+
+    def __setitem__(self, name, value):
+        self.own[name] = value
+
+    def __delitem__(self, name):
+        if name in self.own:
+            del self.own[name]
+            return
+        p = self.parent
+        if p is not None:
+            del p[name]
+            return
+        raise KeyError(name)
+
+    def get(self, name, default=None):
+        try:
+            return self[name]
+        except KeyError:
+            return default
+
+    def __iter__(self):
+        seen = set()
+        p = self
+        while p is not None:
+            if isinstance(p, _Env):
+                for k in p.own:
+                    if k not in seen:
+                        seen.add(k)
+                        yield k
+                p = p.parent
+            else:
+                for k in p:
+                    if k not in seen:
+                        seen.add(k)
+                        yield k
+                break
+
+    def __len__(self):
+        return sum(1 for _ in self)
+
+    def keys(self):
+        return list(self)
+
+    def items(self):
+        return [(k, self[k]) for k in self]
+
+    def update(self, mapping=None, **kwargs):
+        if mapping:
+            for k in mapping:
+                self.own[k] = mapping[k]
+        self.own.update(kwargs)
+
+    def set_nonlocal(self, name, value):
+        p = self.parent
+        while p is not None:
+            if isinstance(p, _Env):
+                if name in p.own:
+                    p.own[name] = value
+                    return True
+                p = p.parent
+            else:
+                if name in p:
+                    p[name] = value
+                    return True
+                return False
+        return False
+
+
+class ExternumProperty(ExternumObject):
+    """A `@property` descriptor: runs the getter/setter closure on access."""
+
+    __slots__ = ("getter", "setter")
+
+    def __init__(self, getter, setter=None):
+        object.__setattr__(self, "getter", getter)
+        object.__setattr__(self, "setter", setter)
+
+    def get(self, instance):
+        getter = object.__getattribute__(self, "getter")
+        vm = object.__getattribute__(getter, "_vm") if isinstance(getter, ExternumClosure) else None
+        if vm is None:
+            raise ExternumError("property getter is not attached to a VM")
+        return vm._call_value(getter, [instance])
+
+    def set(self, instance, value):
+        setter = object.__getattribute__(self, "setter")
+        if setter is None:
+            raise AttributeError("property has no setter")
+        vm = object.__getattribute__(setter, "_vm") if isinstance(setter, ExternumClosure) else None
+        if vm is None:
+            raise ExternumError("property setter is not attached to a VM")
+        vm._call_value(setter, [instance, value])
+
+
 class ExternumStruct(ExternumObject):
     __slots__ = ("__fields", "__typename")
+    _struct_methods: dict = {}
 
     def __init__(self, typename: str, fields: dict):
         object.__setattr__(self, "__typename", typename)
@@ -143,7 +276,14 @@ class ExternumStruct(ExternumObject):
         fields = object.__getattribute__(self, "__fields")
         if name in fields:
             return fields[name]
-        raise AttributeError(f"struct `{object.__getattribute__(self, '__typename')}` has no field `{name}`")
+        tn = object.__getattribute__(self, "__typename")
+        methods = ExternumStruct._struct_methods.get(tn, {})
+        if name in methods:
+            method = methods[name]
+            if isinstance(method, ExternumClosure):
+                return ExternumBoundMethod(self, method)
+            return method
+        raise AttributeError(f"struct `{tn}` has no field `{name}`")
 
     def __setattr__(self, name, value):
         fields = object.__getattribute__(self, "__fields")
@@ -157,12 +297,13 @@ class ExternumStruct(ExternumObject):
 
 
 class ExternumEnum(ExternumObject):
-    __slots__ = ("__data", "__typename", "__variant")
+    __slots__ = ("__data", "__typename", "__variant", "__fields")
 
-    def __init__(self, typename: str, variant: str, data: Any = None):
+    def __init__(self, typename: str, variant: str, data: Any = None, fields: tuple = ()):
         object.__setattr__(self, "__typename", typename)
         object.__setattr__(self, "__variant", variant)
         object.__setattr__(self, "__data", data)
+        object.__setattr__(self, "__fields", tuple(fields or ()))
 
     @property
     def typename(self):
@@ -176,13 +317,50 @@ class ExternumEnum(ExternumObject):
     def data(self):
         return object.__getattribute__(self, "__data")
 
-    def __call__(self, data=None):
-        """Variants are both values and constructors: `Color.RED` / `Some(x)`."""
-        return ExternumEnum(
-            object.__getattribute__(self, "__typename"),
-            object.__getattribute__(self, "__variant"),
-            data,
-        )
+    def __getattr__(self, name):
+        fields = object.__getattribute__(self, "__fields")
+        data = object.__getattribute__(self, "__data")
+        variant = object.__getattribute__(self, "__variant")
+        names = list(fields)
+        if not names:
+            # Unnamed single payload: allow `s.r` for variant `R` as well as `.data`.
+            if variant and name == variant.lower():
+                return data
+            raise AttributeError(f"enum variant `{variant}` has no field `{name}`")
+        if name in names:
+            idx = names.index(name)
+            if len(names) == 1:
+                return data
+            try:
+                return data[idx]
+            except (TypeError, IndexError, KeyError):
+                raise AttributeError(f"enum variant `{variant}` has no value for field `{name}`")
+        if len(names) == 1 and fields[0] == "" and name == variant.lower():
+            return data
+        raise AttributeError(f"enum variant `{variant}` has no field `{name}`")
+
+    def __call__(self, *args, **kwargs):
+        """Variants are both values and constructors: `Color.RED` / `Some(x)`.
+
+        Named payload fields accept positional and keyword arguments:
+        `Rect(3, 4)` and `Rect(w=3, h=4)` both bind `s.w` and `s.h`.
+        """
+        fields = object.__getattribute__(self, "__fields")
+        variant = object.__getattribute__(self, "__variant")
+        typename = object.__getattribute__(self, "__typename")
+        if not fields:
+            data = args[0] if args else kwargs.get("data", None)
+            return ExternumEnum(typename, variant, data)
+        names = [(f or variant.lower()) for f in fields]
+        values = [None] * len(names)
+        for i, val in enumerate(args[: len(names)]):
+            values[i] = val
+        for key, val in kwargs.items():
+            if key not in names:
+                raise TypeError(f"variant `{variant}` has no field `{key}`")
+            values[names.index(key)] = val
+        data = values[0] if len(values) == 1 else tuple(values)
+        return ExternumEnum(typename, variant, data, fields)
 
     def __eq__(self, other):
         if not isinstance(other, ExternumEnum):
@@ -297,6 +475,13 @@ class ExternumBoundMethod(ExternumObject):
         object.__setattr__(self, "_instance", instance)
         object.__setattr__(self, "_closure", closure)
 
+    def __call__(self, *args, **kwargs):
+        closure = object.__getattribute__(self, "_closure")
+        vm = object.__getattribute__(closure, "_vm")
+        if vm is None:
+            raise ExternumError("bound method is not attached to a VM")
+        return vm._call_value(self, list(args), kwargs)
+
     @property
     def instance(self):
         return object.__getattribute__(self, "_instance")
@@ -352,6 +537,18 @@ class ExternumSuper(ExternumObject):
         return object.__getattribute__(self, name)
 
 
+def _ext_dunder(inst, name):
+    """Look up an Externum dunder method on an instance's class."""
+    cls = object.__getattribute__(inst, "_cls")
+    lookup = getattr(cls, "lookup", None)
+    method = lookup(name) if lookup is not None else None
+    if method is None:
+        return None
+    if isinstance(method, ExternumClosure):
+        return ExternumBoundMethod(inst, method)
+    return method
+
+
 class ExternumInstance:
     def __init__(self, cls, attrs: dict = None):
         object.__setattr__(self, "_cls", cls)
@@ -367,22 +564,173 @@ class ExternumInstance:
             return a[name]
         cls = object.__getattribute__(self, "_cls")
         method = cls.lookup(name) if hasattr(cls, "lookup") else None
+        if isinstance(method, ExternumProperty):
+            return method.get(self)
         if method is not None:
             if hasattr(method, "__get__") and not isinstance(method, ExternumClosure):
                 return method.__get__(self, type(self))
             if isinstance(method, ExternumClosure):
                 return ExternumBoundMethod(self, method)
             return method
+        if name != "__getattr__":
+            hook = _ext_dunder(self, "__getattr__")
+            if hook is not None:
+                return hook(name)
         raise AttributeError(f"'{cls.name}' has no attribute '{name}'")
 
     def __setattr__(self, name, value):
+        cls = object.__getattribute__(self, "_cls")
+        found = cls.lookup(name) if hasattr(cls, "lookup") else None
+        if isinstance(found, ExternumProperty):
+            found.set(self, value)
+            return
         a = object.__getattribute__(self, "attrs")
         a[name] = value
 
+    # ── Python protocol methods delegated to Externum dunders ──
+    def __str__(self):
+        m = _ext_dunder(self, "__str__")
+        if m is not None:
+            return str(m())
+        return self.__repr__()
+
     def __repr__(self):
+        m = _ext_dunder(self, "__repr__")
+        if m is not None:
+            return str(m())
         cls = object.__getattribute__(self, "_cls")
         a = object.__getattribute__(self, "attrs")
         return f"{cls.name}({a!r})"
+
+    def __eq__(self, other):
+        m = _ext_dunder(self, "__eq__")
+        if m is not None:
+            return bool(m(other))
+        return self is other
+
+    def __ne__(self, other):
+        m = _ext_dunder(self, "__ne__")
+        if m is not None:
+            return bool(m(other))
+        return not self.__eq__(other)
+
+    def __hash__(self):
+        m = _ext_dunder(self, "__hash__")
+        if m is not None:
+            return int(m())
+        return object.__hash__(self)
+
+    def __bool__(self):
+        m = _ext_dunder(self, "__bool__")
+        if m is not None:
+            return bool(m())
+        return True
+
+    def __len__(self):
+        m = _ext_dunder(self, "__len__")
+        if m is not None:
+            return int(m())
+        raise TypeError("object has no len()")
+
+    def __getitem__(self, key):
+        m = _ext_dunder(self, "__getitem__")
+        if m is not None:
+            return m(key)
+        raise TypeError("object is not subscriptable")
+
+    def __setitem__(self, key, value):
+        m = _ext_dunder(self, "__setitem__")
+        if m is not None:
+            m(key, value)
+            return
+        raise TypeError("object does not support item assignment")
+
+    def __delitem__(self, key):
+        m = _ext_dunder(self, "__delitem__")
+        if m is not None:
+            m(key)
+            return
+        raise TypeError("object does not support item deletion")
+
+    def __iter__(self):
+        m = _ext_dunder(self, "__iter__")
+        if m is not None:
+            return iter(m())
+        raise TypeError("object is not iterable")
+
+    def __contains__(self, item):
+        m = _ext_dunder(self, "__contains__")
+        if m is not None:
+            return bool(m(item))
+        raise TypeError("argument is not a container")
+
+    def __call__(self, *args, **kwargs):
+        m = _ext_dunder(self, "__call__")
+        if m is not None:
+            return m(*args, **kwargs)
+        raise TypeError("object is not callable")
+
+    def __add__(self, other):
+        m = _ext_dunder(self, "__add__")
+        return m(other) if m is not None else NotImplemented
+
+    def __radd__(self, other):
+        m = _ext_dunder(self, "__radd__")
+        return m(other) if m is not None else NotImplemented
+
+    def __sub__(self, other):
+        m = _ext_dunder(self, "__sub__")
+        return m(other) if m is not None else NotImplemented
+
+    def __mul__(self, other):
+        m = _ext_dunder(self, "__mul__")
+        return m(other) if m is not None else NotImplemented
+
+    def __truediv__(self, other):
+        m = _ext_dunder(self, "__truediv__")
+        return m(other) if m is not None else NotImplemented
+
+    def __floordiv__(self, other):
+        m = _ext_dunder(self, "__floordiv__")
+        return m(other) if m is not None else NotImplemented
+
+    def __mod__(self, other):
+        m = _ext_dunder(self, "__mod__")
+        return m(other) if m is not None else NotImplemented
+
+    def __pow__(self, other):
+        m = _ext_dunder(self, "__pow__")
+        return m(other) if m is not None else NotImplemented
+
+    def __iadd__(self, other):
+        m = _ext_dunder(self, "__iadd__")
+        if m is not None:
+            return m(other)
+        return self.__add__(other)
+
+    def __neg__(self):
+        m = _ext_dunder(self, "__neg__")
+        return m() if m is not None else NotImplemented
+
+    def __abs__(self):
+        m = _ext_dunder(self, "__abs__")
+        return m() if m is not None else NotImplemented
+
+    def __lt__(self, other):
+        m = _ext_dunder(self, "__lt__")
+        return m(other) if m is not None else NotImplemented
+
+    def __gt__(self, other):
+        m = _ext_dunder(self, "__gt__")
+        return m(other) if m is not None else NotImplemented
+
+    def __le__(self, other):
+        m = _ext_dunder(self, "__le__")
+        return m(other) if m is not None else NotImplemented
+
+    def __ge__(self, other):
+        m = _ext_dunder(self, "__ge__")
+        return m(other) if m is not None else NotImplemented
 
 
 class ExternumGenerator:
@@ -562,6 +910,13 @@ class VM:
         self._globals["bin"] = self._builtin_bin
         self._globals["open"] = self._builtin_open
         self._globals["format"] = self._builtin_format
+        self._globals["any"] = self._builtin_any
+        self._globals["all"] = self._builtin_all
+        self._globals["map"] = self._builtin_map
+        self._globals["filter"] = self._builtin_filter
+        self._globals["divmod"] = self._builtin_divmod
+        self._globals["pow"] = self._builtin_pow
+        self._globals["iter"] = self._builtin_iter
         self._globals["True"] = True
         self._globals["False"] = False
         self._globals["None"] = None
@@ -728,8 +1083,9 @@ class VM:
         self._call_stack.append((saved_fn, saved_ip))
         self._defer_stack.append([])
         try:
-            # Build local vars: named args first, then defaults
-            local_vars = dict(upvalues or {})
+            # Build this frame's own locals; the closure upvalues become the
+            # parent scope so outer variables stay shared and mutable.
+            local_vars = {}
             # Set defaults first
             for name, default_val in fn.kw_defaults.items():
                 local_vars[name] = default_val
@@ -752,6 +1108,7 @@ class VM:
                 fn_name=fn.name,
                 fn_obj=fn_obj or fn,
                 yield_sink=yield_sink,
+                parent=upvalues or None,
             )
         finally:
             self._run_deferred(self._defer_stack.pop())
@@ -910,10 +1267,11 @@ class VM:
         fn_name: str = "<module>",
         fn_obj: "BytecodeFunction | None" = None,
         yield_sink: list = None,
+        parent=None,
     ) -> Any:
         ip = 0
         stack = self._stack
-        locals_ = dict(local_vars)
+        locals_ = _Env(dict(local_vars), parent)
         try_depth = 0
         catch_ip = None
         # stack of (catch_ip) for nested try blocks — innermost last
@@ -977,16 +1335,21 @@ class VM:
                     name = constants[idx]
                     if name == "main" and self._current_fn is None:
                         self._main_was_called = True
-                    if name in self._globals:
-                        stack.append(self._globals[name])
-                    elif name in locals_:
+                    if name in locals_:
                         stack.append(locals_[name])
+                    elif name in self._globals:
+                        stack.append(self._globals[name])
                     else:
                         raise ExternumError(f"undefined global `{name}`")
                 elif op == STORE_GLOBAL:
                     idx = _read_u16()
                     name = constants[idx]
-                    self._globals[name] = stack.pop()
+                    value = stack.pop()
+                    if fn_obj is not None and name in getattr(fn_obj, "nonlocal_names", ()):
+                        if not locals_.set_nonlocal(name, value):
+                            self._globals[name] = value
+                    else:
+                        self._globals[name] = value
 
                 # ── stack manipulation ──
                 elif op == POP:
@@ -1119,7 +1482,7 @@ class VM:
                 elif op == MAKE_FN:
                     idx = _read_u16()
                     fn = all_fns[idx]
-                    closure = ExternumClosure(fn, dict(locals_), self, all_fns)
+                    closure = ExternumClosure(fn, locals_, self, all_fns)
                     stack.append(closure)
                     if self._capture_closures is not None:
                         self._capture_closures.append(closure)
@@ -1212,7 +1575,12 @@ class VM:
                         else:
                             stack.append(getattr(obj, name))
                     elif isinstance(obj, dict):
-                        stack.append(obj[name])
+                        # `d['k']` is a subscript; `d.get(...)` / `d.items()`
+                        # are attributes. Fall back to getattr for methods.
+                        if name in obj:
+                            stack.append(obj[name])
+                        else:
+                            stack.append(getattr(obj, name))
                     else:
                         stack.append(getattr(obj, name))
                 elif op == SET_ATTR:
@@ -1223,9 +1591,22 @@ class VM:
                     if isinstance(obj, ExternumStruct):
                         obj.__setattr__(name, val)
                     elif isinstance(obj, ExternumInstance):
-                        obj.attrs[name] = val
+                        obj.__setattr__(name, val)
                     elif isinstance(obj, ExternumClass):
-                        obj.methods[name] = val
+                        decorators = []
+                        if isinstance(val, ExternumClosure):
+                            decorators = list(getattr(val.fn, "decorators", []) or [])
+                        if any(d == "property" for d in decorators):
+                            obj.methods[name] = ExternumProperty(val)
+                        elif any(d.endswith(".setter") for d in decorators):
+                            prop_name = next(d[: -len(".setter")] for d in decorators if d.endswith(".setter"))
+                            prop = obj.lookup(prop_name)
+                            if isinstance(prop, ExternumProperty):
+                                object.__setattr__(prop, "setter", val)
+                            else:
+                                obj.methods[name] = val
+                        else:
+                            obj.methods[name] = val
                     elif isinstance(obj, dict):
                         obj[name] = val
                     else:
@@ -1259,6 +1640,14 @@ class VM:
                     idx = stack.pop()
                     obj = stack.pop()
                     del obj[idx]
+                elif op == SET_SLICE:
+                    # compiler pushes (obj, start, stop, step, value)
+                    val = stack.pop()
+                    step = stack.pop()
+                    stop = stack.pop()
+                    start = stack.pop()
+                    obj = stack.pop()
+                    obj[start:stop:step] = val
                 elif op == DEL_ATTR:
                     name = constants[_read_u16()]
                     obj = stack.pop()
@@ -1335,21 +1724,28 @@ class VM:
                     name_idx = _read_u16()
                     _field_count = _read_u8()
                     descriptor = constants[name_idx]
-                    if isinstance(descriptor, tuple) and len(descriptor) == 2:
+                    defaults = ()
+                    if isinstance(descriptor, tuple) and len(descriptor) >= 2:
                         name, field_names = descriptor[0], list(descriptor[1])
+                        if len(descriptor) >= 3:
+                            defaults = tuple(descriptor[2])
                     else:
                         name = descriptor
                         field_names = [f"field{i}" for i in range(_field_count)]
 
-                    def _make_struct_factory(_n=name, _fn=tuple(field_names)):
+                    def _make_struct_factory(_n=name, _fn=tuple(field_names), _defs=defaults):
                         def _factory(*args, **kwargs):
                             fields = dict(zip(_fn, args))
                             for k, v in kwargs.items():
                                 if k not in _fn:
                                     raise ExternumError(f"struct `{_n}` has no field `{k}`")
                                 fields[k] = v
-                            for f in _fn:
-                                fields.setdefault(f, None)
+                            for i, f in enumerate(_fn):
+                                if f not in fields:
+                                    fields[f] = _defs[i] if i < len(_defs) else None
+                            methods = {k: v for k, v in vars(_factory).items() if not k.startswith("__")}
+                            if methods:
+                                ExternumStruct._struct_methods[_n] = methods
                             return ExternumStruct(_n, fields)
 
                         return _factory
@@ -1359,12 +1755,18 @@ class VM:
                     name_idx = _read_u16()
                     variant_count = _read_u8()
                     descriptor = constants[name_idx]
-                    if isinstance(descriptor, tuple) and len(descriptor) == 2:
+                    variant_fields = {}
+                    if isinstance(descriptor, tuple) and len(descriptor) >= 2:
                         name, variant_names = descriptor[0], list(descriptor[1])
+                        if len(descriptor) >= 3 and isinstance(descriptor[2], dict):
+                            variant_fields = descriptor[2]
                     else:
                         name, variant_names = descriptor, []
                     # Each variant is a value *and* a constructor (ExternumEnum.__call__).
-                    attrs = {v: ExternumEnum(name, v) for v in variant_names}
+                    attrs = {
+                        v: ExternumEnum(name, v, fields=tuple(variant_fields.get(v, ())))
+                        for v in variant_names
+                    }
                     attrs["__qualname__"] = name
                     stack.append(type(name, (), attrs))
                 elif op == ENUM_VARIANT:
@@ -1495,8 +1897,12 @@ class VM:
                             item = item.strip()
                             if not item:
                                 continue
+                            alias = None
+                            if " as " in item:
+                                item, alias = item.split(" as ", 1)
+                                item, alias = item.strip(), alias.strip()
                             short, mod_obj = _import_to_target(item)
-                            _store(short, mod_obj)
+                            _store(alias or short, mod_obj)
                     elif import_str.startswith("from "):
                         rest = import_str[5:].strip()
                         parts = rest.split(" import ")
@@ -1699,6 +2105,20 @@ class VM:
             return self._builtin_term_getstr(*args)
         elif code == 74:
             return self._builtin_term_attr(*args)
+        elif code == 75:
+            return self._builtin_any(*args)
+        elif code == 76:
+            return self._builtin_all(*args)
+        elif code == 77:
+            return self._builtin_map(*args)
+        elif code == 78:
+            return self._builtin_filter(*args)
+        elif code == 79:
+            return self._builtin_divmod(*args)
+        elif code == 80:
+            return self._builtin_pow(*args)
+        elif code == 81:
+            return self._builtin_iter(*args)
         raise ExternumError(f"unknown intrinsic: {code}")
 
     # ── builtins ────────────────────────────────────────────────────
@@ -1739,6 +2159,8 @@ class VM:
         return dict(*args, **kwargs) if args else {}
 
     def _builtin_tuple(self, *args):
+        if len(args) == 1 and hasattr(args[0], "__iter__"):
+            return tuple(args[0])
         return tuple(args)
 
     def _builtin_set(self, *args):
@@ -1750,7 +2172,28 @@ class VM:
         return iter(range(*args))
 
     def _builtin_type(self, obj):
-        return type(obj).__name__
+        return _TypeName(type(obj).__name__)
+
+    def _builtin_any(self, iterable):
+        return any(iterable)
+
+    def _builtin_all(self, iterable):
+        return all(iterable)
+
+    def _builtin_map(self, fn, *iterables):
+        return list(map(fn, *iterables))
+
+    def _builtin_filter(self, fn, iterable):
+        return list(filter(fn, iterable))
+
+    def _builtin_divmod(self, a, b):
+        return divmod(a, b)
+
+    def _builtin_pow(self, a, b, mod=None):
+        return pow(a, b) if mod is None else pow(a, b, mod)
+
+    def _builtin_iter(self, obj, sentinel=None):
+        return iter(obj) if sentinel is None else iter(obj, sentinel)
 
     def _builtin_isinstance(self, obj, cls):
         if isinstance(cls, ExternumClass):

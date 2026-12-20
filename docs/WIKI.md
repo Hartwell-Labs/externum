@@ -24,7 +24,9 @@ pure Python 3.10+ with zero external dependencies.
 | Analysis | `externum/analysis.py` | Macro/comptime expansion and the strict pipeline |
 | DRM | `externum/drm.py` | License keys, watermark, tamper-detection, obfuscation |
 | Runtime | `externum/runtime/` | Execution, `.ext` module loader, REPL, memory/concurrency helpers (`rtlib.py`) |
-| CLI | `externum/__main__.py` | `run`, `repl`, `compile`, `keygen` |
+| Bash backend | `externum/bash_backend.py` | Compiles statements to standalone Bash |
+| Translator | `externum/translate.py` | Best-effort Python/Rust → `.ext` conversion |
+| CLI | `externum/__main__.py` | `run`, `repl`, `compile`, `keygen`, `check`, `vm`, `ide`, `translate` |
 
 ## Language features
 
@@ -157,8 +159,10 @@ externum program.ext --target python|bash|binary|all
 externum program.ext -o out.py
 externum --version                   # Externum 4.4.1
 
-# hard mode
-externum run program.ext --hard
+# strict checks are on by default; opt out with --no-check
+externum check program.ext
+externum run program.ext --no-check
+externum translate old.py -o old.ext
 
 # DRM
 externum compile program.ext --protect --app-id X --author Y --secret S
@@ -183,7 +187,7 @@ source (.ext) → Lexer → tokens → Parser → AST → Compiler → python/ba
 
 ## Tests
 
-`python3 -m unittest discover -s tests` — **452 tests** covering lexer,
+`python3 -m unittest discover -s tests` — **492 tests** covering lexer,
 parser, compiler and runtime (classes, exceptions, imports, lambdas,
 comprehensions, generators, stdlib, REPL), plus the suites:
 `tests/test_drm.py` (license keys, watermark, tamper-detection,
@@ -226,15 +230,16 @@ Rules the checker applies:
 - A container without arguments (`List`, `Dict`) stays `Any`-typed: the
   strict rules still apply, but element types are unknown.
 
-## Hard Mode (`externum run --hard` / `compile --hard`)
+## Strict checking (default)
 
-The hardcore ruleset turns Externum into a genuinely difficult language:
+The strict checker runs by default on `run`, `compile` and `vm`.
+`--no-check` opts out for legacy code. The rules:
 
 - **Declarations are mandatory.** `x = 5` is a compile error; write
   `x: Int = 5`. Types: `Int, Float, Str, Bool, Void, Any, Ptr[T], List[T],
   Dict[K, V], Optional[T]`.
-- **Static typing.** `x: Int = 'nope'` fails; `Int` widens to `Float`;
-  function `-> Type` return types are enforced against `return` statements.
+- **Static typing.** `x: Int = 'nope'` fails; there is no implicit `Int` →
+  `Float` widening; function `-> Type` return types are enforced.
 - **Ownership.** `p: Ptr[Int] = alloc(Int)`; read/write via `@p`; `free(p)`
   exactly once. Double-free, use-after-free, deref of a non-pointer and
   `free()` of a non-pointer are **compile errors** (see `externum/typesys.py`).
@@ -282,8 +287,9 @@ the full-surface `examples/titan_tour.ext`:
   triple-quoted strings, `print(sep=, end=)`.
 - **`defer`** — runs on every exit path of a function.
 
-Anywhere the two still differ is tracked in `CHANGELOG.md`; the VM is the
-default backend for `externum run`.
+Anywhere the two still differ is tracked in `CHANGELOG.md`. The Python
+transpiler is the default backend for `externum run`; pass `--backend vm`
+for the bytecode VM.
 
 ## DRM (`externum compile --protect`)
 

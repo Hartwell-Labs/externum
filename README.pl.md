@@ -77,17 +77,15 @@ nums = [f for f in fibonacci(10) if f % 2 == 0]
 externum run examples/pokedex.ext
 ```
 
-## Hard Mode (`--hard`) — giga trudny
+## Ścisły checker (domyślny)
 
-Uruchom dowolny program przez `externum run program.ext --hard` (albo
-`compile … --hard`), by włączyć hardcore'owy ruleset. Istniejące programy,
-które go łamią, zawodzą głośno:
+Checker działa domyślnie w `run`, `compile` i `vm`. Flaga `--no-check`
+wyłącza go dla starych plików. Zasady:
 
 - **Obowiązkowe deklaracje** — każda zmienna potrzebuje `x: Typ` przed
   użyciem; użycie niezadeklarowanej nazwy to błąd kompilacji.
 - **Statyczne typowanie** — niezgodności przypisań/zwracanych wartości są
-  odrzucane na etapie kompilacji (`Int` rozszerza się do `Float`; reszta
-  musi się zgadzać).
+  odrzucane na etapie kompilacji (bez automatycznego `Int` → `Float`).
 - **Ręczna pamięć** — `alloc(Int)`, `free(p)`, dereferencja `@p`;
   double-free i use-after-free to **błędy kompilacji** (ownership jest
   egzekwowane).
@@ -101,7 +99,8 @@ które go łamią, zawodzą głośno:
 - **Egzotyczne operatory** — `≠`, `≈`, `←` działają jak `!=`, `==`, `=`.
 
 ```bash
-externum run examples/hardcore.ext --hard
+externum check examples/hardcore.ext
+externum run examples/hardcore.ext --no-check
 ```
 
 ## DRM (`--protect`) — obfuskacja, watermark, licencja

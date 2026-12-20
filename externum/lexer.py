@@ -334,7 +334,10 @@ class Lexer:
         char = self.source[self.pos]
 
         if char == "\n":
-            self.tokens.append(Token("NEWLINE", "\n", (self.line, self.col)))
+            # Inside brackets a newline is whitespace, not a statement break
+            # (Python semantics): `x = (1 +\n 2)` and multi-line calls work.
+            if self.bracket_depth == 0:
+                self.tokens.append(Token("NEWLINE", "\n", (self.line, self.col)))
             self.line += 1
             self.col = 1
             self.pos += 1
@@ -411,27 +414,28 @@ class Lexer:
             self.pos = end + 1
             return
 
-        if m := re.match(r"0b[01]+", self.source[self.pos :]):
-            value = int(m.group(0), 2)
+        if m := re.match(r"0b[01_]+", self.source[self.pos :]):
+            value = int(m.group(0).replace("_", ""), 2)
             self.tokens.append(Token("BINARY_NUMBER", value, (self.line, self.col)))
             self.pos += len(m.group(0))
             return
 
-        if m := re.match(r"0o[0-7]+", self.source[self.pos :]):
-            value = int(m.group(0), 8)
+        if m := re.match(r"0o[0-7_]+", self.source[self.pos :]):
+            value = int(m.group(0).replace("_", ""), 8)
             self.tokens.append(Token("OCTAL_NUMBER", value, (self.line, self.col)))
             self.pos += len(m.group(0))
             return
 
-        if m := re.match(r"0x[0-9a-fA-F]+", self.source[self.pos :]):
-            value = int(m.group(0), 16)
+        if m := re.match(r"0x[0-9a-fA-F_]+", self.source[self.pos :]):
+            value = int(m.group(0).replace("_", ""), 16)
             self.tokens.append(Token("HEX_NUMBER", value, (self.line, self.col)))
             self.pos += len(m.group(0))
             return
 
-        if m := re.match(r"\d+(\.\d+)?", self.source[self.pos :]):
+        if m := re.match(r"\d[\d_]*(\.[\d_]+)?", self.source[self.pos :]):
             val = m.group(0)
-            value = float(val) if "." in val else int(val)
+            clean = val.replace("_", "")
+            value = float(clean) if "." in clean else int(clean)
             self.tokens.append(Token("NUMBER", value, (self.line, self.col)))
             self.pos += len(val)
             return
